@@ -22,3 +22,7 @@ export {
   type SafeLogContext,
   type SafeLogPrimitive,
 } from './logger';
+export {
+  syncAppSwitcherPrivacyGuard,
+  type ScreenCaptureController,
+} from './screenPrivacy';

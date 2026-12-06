@@ -1,0 +1,185 @@
+/**
+ * Home Screen 3-Tab Radar Aggregator (Active | Quotes | Unpaid).
+ * Pure TypeScript (zero Expo/RN imports) using exact integer-cents totals.
+ */
+
+import type { Client, DocumentRecord, Job, LineItem } from '../db/types';
+import { calculateDocumentTotals } from './tax';
+
+const MS_PER_DAY = 86_400_000;
+
+export type RadarTabKey = 'active' | 'quotes' | 'unpaid';
+
+export interface RadarJobCard {
+  readonly job: Job;
+  readonly clientName: string;
+  readonly totalCents: number;
+  readonly unpaidCents: number;
+  readonly overdueDays: number;
+  readonly docNumber: string | null;
+}
+
+export interface HomeRadarModel {
+  readonly totalUnpaidCents: number;
+  readonly active: readonly RadarJobCard[];
+  readonly quotes: readonly RadarJobCard[];
+  readonly unpaid: readonly RadarJobCard[];
+}
+
+export interface BuildHomeRadarInput {
+  readonly jobs: readonly Job[];
+  readonly clients: readonly Client[];
+  readonly lineItemsByJobId: Readonly<Record<string, readonly LineItem[]>>;
+  readonly documentsByJobId: Readonly<Record<string, readonly DocumentRecord[]>>;
+  readonly gstRegistered: boolean;
+  readonly nowMs?: number;
+}
+
+/**
+ * Computes whole elapsed days since an invoice was issued (or job fallback timestamp).
+ */
+export function calculateOverdueDays(
+  issuedAtIso: string | null,
+  fallbackIso: string,
+  nowMs: number = Date.now()
+): number {
+  const refIso = issuedAtIso ?? fallbackIso;
+  const refMs = Date.parse(refIso);
+  if (!Number.isFinite(refMs)) {
+    return 0;
+  }
+  const diff = nowMs - refMs;
+  if (diff <= 0) {
+    return 0;
+  }
+  return Math.floor(diff / MS_PER_DAY);
+}
+
+/**
+ * Categorizes jobs into Active, Quotes, and Unpaid radar tabs and computes total `$` Unpaid in integer cents.
+ */
+export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel {
+  const nowMs = input.nowMs ?? Date.now();
+  const clientNameById = new Map<string, string>();
+  for (const client of input.clients) {
+    clientNameById.set(client.id, client.name);
+  }
+
+  const active: RadarJobCard[] = [];
+  const quotes: RadarJobCard[] = [];
+  const unpaid: RadarJobCard[] = [];
+  let totalUnpaidCents = 0;
+
+  for (const job of input.jobs) {
+    if (job.status === 'void' || job.status === 'paid') {
+      continue;
+    }
+
+    const clientName = clientNameById.get(job.client_id) ?? 'Unknown Client';
+    const items = input.lineItemsByJobId[job.id] ?? [];
+    const docs = input.documentsByJobId[job.id] ?? [];
+
+    const computedTotals = calculateDocumentTotals({
+      lines: items,
+      gst_registered: input.gstRegistered,
+      doc_type: job.status === 'quoted' ? 'quote' : 'invoice',
+    });
+
+    const nonVoidInvoices = docs.filter(
+      (doc) => doc.doc_type === 'invoice' && doc.status !== 'void'
+    );
+
+    const unpaidInvoices = nonVoidInvoices.filter(
+      (doc) =>
+        (doc.status === 'sent' || doc.status === 'partial') &&
+        doc.total_cents - doc.amount_paid_cents > 0
+    );
+
+    const activeQuote = docs.find(
+      (doc) => doc.doc_type === 'quote' && doc.status !== 'void'
+    );
+
+    if (unpaidInvoices.length > 0) {
+      let unpaidCents = 0;
+      let totalCents = 0;
+      let maxOverdueDays = 0;
+      let docNumber: string | null = null;
+
+      for (const inv of unpaidInvoices) {
+        const balance = Math.max(0, inv.total_cents - inv.amount_paid_cents);
+        unpaidCents += balance;
+        totalCents += inv.total_cents;
+        const days = calculateOverdueDays(inv.issued_at, job.updated_at, nowMs);
+        if (days > maxOverdueDays) {
+          maxOverdueDays = days;
+        }
+        if (docNumber === null) {
+          docNumber = inv.doc_number;
+        }
+      }
+
+      totalUnpaidCents += unpaidCents;
+      unpaid.push({
+        job,
+        clientName,
+        totalCents,
+        unpaidCents,
+        overdueDays: maxOverdueDays,
+        docNumber,
+      });
+      continue;
+    }
+
+    // Fallback when a job is marked `invoiced` before a formal DocumentRecord row has been issued:
+    // If invoice documents already exist and none are unpaid (e.g. all paid), do NOT double-count as unpaid.
+    if (job.status === 'invoiced' && nonVoidInvoices.length === 0) {
+      const unpaidCents = computedTotals.total_cents;
+      const overdueDays = calculateOverdueDays(null, job.updated_at, nowMs);
+      totalUnpaidCents += unpaidCents;
+      unpaid.push({
+        job,
+        clientName,
+        totalCents: computedTotals.total_cents,
+        unpaidCents,
+        overdueDays,
+        docNumber: null,
+      });
+      continue;
+    }
+
+    if (job.status === 'invoiced' && nonVoidInvoices.length > 0) {
+      // All non-void invoices on this job are settled or $0 draft; exclude from Unpaid/Active/Quotes.
+      continue;
+    }
+
+    if (job.status === 'quoted' || activeQuote !== undefined) {
+      quotes.push({
+        job,
+        clientName,
+        totalCents: activeQuote ? activeQuote.total_cents : computedTotals.total_cents,
+        unpaidCents: 0,
+        overdueDays: 0,
+        docNumber: activeQuote?.doc_number ?? null,
+      });
+      continue;
+    }
+
+    if (job.status === 'active') {
+      active.push({
+        job,
+        clientName,
+        totalCents: computedTotals.total_cents,
+        unpaidCents: 0,
+        overdueDays: 0,
+        docNumber: null,
+      });
+    }
+  }
+
+  return {
+    totalUnpaidCents,
+    active,
+    quotes,
+    unpaid,
+  };
+}

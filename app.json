@@ -32,6 +32,14 @@
         }
       ],
       "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow DocketPad to import job photos and supplier receipts into your private encrypted workspace.",
+          "cameraPermission": "Allow DocketPad to capture job photos and supplier receipts offline.",
+          "microphonePermission": false
+        }
+      ],
       "./plugins/withHardenedSecurity"
     ],
     "experiments": {
