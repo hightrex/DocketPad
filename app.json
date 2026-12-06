@@ -1,0 +1,35 @@
+{
+  "expo": {
+    "name": "DocketPad",
+    "slug": "docketpad",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "docketpad",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "au.com.docketpad.app",
+      "config": {
+        "usesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "au.com.docketpad.app",
+      "allowBackup": false
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true
+        }
+      ],
+      "expo-secure-store"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
