@@ -16,7 +16,12 @@
     },
     "android": {
       "package": "au.com.docketpad.app",
-      "allowBackup": false
+      "allowBackup": false,
+      "blockedPermissions": [
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.RECORD_AUDIO"
+      ]
     },
     "plugins": [
       "expo-router",
@@ -26,7 +31,8 @@
           "useSQLCipher": true
         }
       ],
-      "expo-secure-store"
+      "expo-secure-store",
+      "./plugins/withHardenedSecurity"
     ],
     "experiments": {
       "typedRoutes": true

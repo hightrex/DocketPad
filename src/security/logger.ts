@@ -1,7 +1,7 @@
 /**
  * Zero-PII Logger for DocketPad.
  * - Completely silent when `__DEV__ === false` (or when `__DEV__` is undefined in production builds).
- * - Forbids logging ABNs, client/business names, phone numbers, emails, addresses, bank details (BSB/Acc/PayID), or cryptographic keys.
+ * - Forbids logging ABNs, TFNs, client/business names, phone numbers, emails, addresses, bank details (BSB/Acc/PayID), credentials, or cryptographic keys.
  * - Pure TypeScript with zero Expo native imports.
  */
 
@@ -9,6 +9,9 @@ declare const __DEV__: boolean | undefined;
 
 export type ForbiddenPiiFields = {
   abn?: never;
+  tfn?: never;
+  tax_file_number?: never;
+  taxFileNumber?: never;
   name?: never;
   client_name?: never;
   clientName?: never;
@@ -30,6 +33,11 @@ export type ForbiddenPiiFields = {
   key?: never;
   dbKey?: never;
   hexKey?: never;
+  pin?: never;
+  password?: never;
+  passphrase?: never;
+  secret?: never;
+  token?: never;
 };
 
 export type SafeLogPrimitive = string | number | boolean | null | undefined;
@@ -37,16 +45,16 @@ export type SafeLogPrimitive = string | number | boolean | null | undefined;
 export type SafeLogContext = Record<string, SafeLogPrimitive> & ForbiddenPiiFields;
 
 const FORBIDDEN_KEY_PATTERN =
-  /^(abn|name|.*_name|.*Name|phone|mobile|tel|email|address|bsb|acc|account.*|payid|pay_id|licence.*|.*key.*|signature.*)$/i;
+  /^(abn|tfn|tax_?file.*|name|.*_name|.*Name|phone|mobile|tel|email|address|bsb|acc|account.*|payid|pay_id|licence.*|.*key.*|signature.*|pin|password|passphrase|.*secret.*|.*token.*)$/i;
 
-// Matches 64-char hex keys, emails, BSBs (123-456), AU phones (+61 / 04xx...), 11-digit ABNs, and 6-11 digit account sequences.
+// Matches 64-char hex keys, emails, BSBs (123-456), AU phones (+61 / 04xx...), 11-digit ABNs, and 6-19 digit contiguous or spaced account/TFN/card runs.
 const PII_VALUE_PATTERNS: readonly RegExp[] = [
   /\b[0-9a-fA-F]{64}\b/g, // 256-bit hex key
   /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, // Email / email-style PayID
   /\b\d{3}-\d{3}\b/g, // Australian BSB (e.g., 062-000)
   /(?:\+?61[\s-]?|0)[2-478](?:[\s-]?\d){8}\b/g, // Australian mobile/landline phone
   /\b\d{2}[\s-]?\d{3}[\s-]?\d{3}[\s-]?\d{3}\b/g, // 11-digit Australian ABN
-  /\b\d{6,11}\b/g, // Raw bank account / unspaced ABN / phone digits
+  /\b(?:\d[\s-]?){5,18}\d\b/g, // Contiguous or spaced bank account / TFN / card digit sequences (6-19 digits)
 ];
 
 export const REDACTED_TOKEN = '[REDACTED_PII]';
@@ -60,7 +68,7 @@ function isDevEnvironment(): boolean {
 }
 
 /**
- * Scrubs any accidental PII patterns (ABN, phone, BSB, bank account, email/PayID, hex key) from a string.
+ * Scrubs any accidental PII patterns (ABN, TFN, phone, BSB, bank account, card, email/PayID, hex key) from a string.
  */
 export function scrubPiiString(input: string): string {
   let sanitized = input;
@@ -93,8 +101,8 @@ export function sanitizeLogContext(
     } else if (
       typeof rawValue === 'number' ||
       typeof rawValue === 'boolean' ||
-      rawValue === null ||
-      rawValue === undefined
+      typeof rawValue === 'undefined' ||
+      rawValue === null
     ) {
       sanitized[rawKey] = rawValue;
     } else {

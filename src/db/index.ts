@@ -3,9 +3,16 @@
  * For the native `expo-sqlite` singleton connection, import from `./client`.
  */
 
-export { bootstrapEncryptedConnection, SqlCipherUnavailableError } from './bootstrap';
+export {
+  bootstrapEncryptedConnection,
+  checkpointDatabaseWal,
+  DatabaseIntegrityError,
+  DatabaseMigrationError,
+  SqlCipherUnavailableError,
+} from './bootstrap';
 export {
   assertIntegerCents,
+  assertNonNegativeIntegerCents,
   assertNullableIntegerCents,
   buildParameterizedQuery,
   businessProfileQueries,
@@ -28,11 +35,19 @@ export {
   type DocketPadRepositories,
 } from './repositories';
 export {
+  LATEST_SCHEMA_VERSION,
   PRAGMA_CIPHER_VERSION,
   PRAGMA_FOREIGN_KEYS_ON,
+  PRAGMA_GET_USER_VERSION,
   PRAGMA_JOURNAL_WAL,
   PRAGMA_SECURE_DELETE_ON,
+  PRAGMA_TEMP_STORE_MEMORY,
+  PRAGMA_TRUSTED_SCHEMA_OFF,
+  PRAGMA_WAL_CHECKPOINT_TRUNCATE,
+  SCHEMA_MIGRATIONS,
   SCHEMA_STATEMENTS,
+  SQL_VERIFY_KEY_INTEGRITY,
+  type SchemaMigration,
 } from './schema';
 export type {
   BusinessProfile,

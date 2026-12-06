@@ -41,6 +41,19 @@ export function assertIntegerCents(value: number, fieldName: string): number {
   return value;
 }
 
+export function assertNonNegativeIntegerCents(
+  value: number,
+  fieldName: string
+): number {
+  assertIntegerCents(value, fieldName);
+  if (value < 0) {
+    throw new RangeError(
+      `Expected non-negative integer cents for "${fieldName}", received: ${String(value)}`
+    );
+  }
+  return value;
+}
+
 export function assertNullableIntegerCents(
   value: number | null | undefined,
   fieldName: string
@@ -48,7 +61,16 @@ export function assertNullableIntegerCents(
   if (value === null || value === undefined) {
     return null;
   }
-  return assertIntegerCents(value, fieldName);
+  return assertNonNegativeIntegerCents(value, fieldName);
+}
+
+function assertNonNegativeQuantity(qty: number): number {
+  if (!Number.isFinite(qty) || qty < 0) {
+    throw new RangeError(
+      `Expected finite non-negative qty, received: ${String(qty)}`
+    );
+  }
+  return qty;
 }
 
 /**
@@ -116,6 +138,9 @@ export const businessProfileQueries = {
     }
     if (!Number.isSafeInteger(profile.default_markup_pct)) {
       throw new TypeError('default_markup_pct must be a safe integer.');
+    }
+    if (profile.default_markup_pct < 0) {
+      throw new RangeError('default_markup_pct must be >= 0.');
     }
     return buildParameterizedQuery(SQL_UPSERT_BUSINESS_PROFILE, [
       profile.name,
@@ -342,8 +367,8 @@ export const lineItemQueries = {
       item.job_id,
       item.type,
       item.description,
-      item.qty,
-      assertIntegerCents(item.unit_price_cents, 'unit_price_cents'),
+      assertNonNegativeQuantity(item.qty),
+      assertNonNegativeIntegerCents(item.unit_price_cents, 'unit_price_cents'),
       boolToInt(item.is_tax_inclusive),
       boolToInt(item.gst_applicable),
       assertNullableIntegerCents(item.cost_price_cents, 'cost_price_cents'),
@@ -359,9 +384,11 @@ export const lineItemQueries = {
   },
 
   update(id: string, patch: LineItemPatch): ParameterizedQuery {
+    const qty =
+      patch.qty !== undefined ? assertNonNegativeQuantity(patch.qty) : 0;
     const unitPrice =
       patch.unit_price_cents !== undefined
-        ? assertIntegerCents(patch.unit_price_cents, 'unit_price_cents')
+        ? assertNonNegativeIntegerCents(patch.unit_price_cents, 'unit_price_cents')
         : 0;
     const costPrice =
       patch.cost_price_cents !== undefined
@@ -374,7 +401,7 @@ export const lineItemQueries = {
       patch.description !== undefined ? 1 : 0,
       patch.description ?? '',
       patch.qty !== undefined ? 1 : 0,
-      patch.qty ?? 0,
+      qty,
       patch.unit_price_cents !== undefined ? 1 : 0,
       unitPrice,
       patch.is_tax_inclusive !== undefined ? 1 : 0,
@@ -510,16 +537,36 @@ const SQL_DELETE_DOCUMENT = `DELETE FROM documents WHERE id = ?;`;
 
 export const documentQueries = {
   insert(doc: DocumentRecord): ParameterizedQuery {
+    const subtotalCents = assertNonNegativeIntegerCents(
+      doc.subtotal_cents,
+      'subtotal_cents'
+    );
+    const gstCents = assertNonNegativeIntegerCents(doc.gst_cents, 'gst_cents');
+    const totalCents = assertNonNegativeIntegerCents(
+      doc.total_cents,
+      'total_cents'
+    );
+    const amountPaidCents = assertNonNegativeIntegerCents(
+      doc.amount_paid_cents,
+      'amount_paid_cents'
+    );
+
+    if (totalCents !== subtotalCents + gstCents) {
+      throw new RangeError(
+        `Document total_cents (${totalCents}) must equal subtotal_cents (${subtotalCents}) + gst_cents (${gstCents}).`
+      );
+    }
+
     return buildParameterizedQuery(SQL_INSERT_DOCUMENT, [
       doc.id,
       doc.job_id,
       doc.doc_type,
       doc.doc_number,
       doc.status,
-      assertIntegerCents(doc.subtotal_cents, 'subtotal_cents'),
-      assertIntegerCents(doc.gst_cents, 'gst_cents'),
-      assertIntegerCents(doc.total_cents, 'total_cents'),
-      assertIntegerCents(doc.amount_paid_cents, 'amount_paid_cents'),
+      subtotalCents,
+      gstCents,
+      totalCents,
+      amountPaidCents,
       doc.signature_path,
       doc.issued_at,
       doc.paid_at,
@@ -539,6 +586,17 @@ export const documentQueries = {
   },
 
   update(id: string, patch: DocumentPatch): ParameterizedQuery {
+    if (
+      patch.subtotal_cents !== undefined &&
+      patch.gst_cents !== undefined &&
+      patch.total_cents !== undefined &&
+      patch.total_cents !== patch.subtotal_cents + patch.gst_cents
+    ) {
+      throw new RangeError(
+        `Document total_cents (${patch.total_cents}) must equal subtotal_cents (${patch.subtotal_cents}) + gst_cents (${patch.gst_cents}).`
+      );
+    }
+
     return buildParameterizedQuery(SQL_UPDATE_DOCUMENT, [
       patch.doc_type !== undefined ? 1 : 0,
       patch.doc_type ?? 'invoice',
@@ -548,17 +606,19 @@ export const documentQueries = {
       patch.status ?? 'draft',
       patch.subtotal_cents !== undefined ? 1 : 0,
       patch.subtotal_cents !== undefined
-        ? assertIntegerCents(patch.subtotal_cents, 'subtotal_cents')
+        ? assertNonNegativeIntegerCents(patch.subtotal_cents, 'subtotal_cents')
         : 0,
       patch.gst_cents !== undefined ? 1 : 0,
-      patch.gst_cents !== undefined ? assertIntegerCents(patch.gst_cents, 'gst_cents') : 0,
+      patch.gst_cents !== undefined
+        ? assertNonNegativeIntegerCents(patch.gst_cents, 'gst_cents')
+        : 0,
       patch.total_cents !== undefined ? 1 : 0,
       patch.total_cents !== undefined
-        ? assertIntegerCents(patch.total_cents, 'total_cents')
+        ? assertNonNegativeIntegerCents(patch.total_cents, 'total_cents')
         : 0,
       patch.amount_paid_cents !== undefined ? 1 : 0,
       patch.amount_paid_cents !== undefined
-        ? assertIntegerCents(patch.amount_paid_cents, 'amount_paid_cents')
+        ? assertNonNegativeIntegerCents(patch.amount_paid_cents, 'amount_paid_cents')
         : 0,
       patch.signature_path !== undefined ? 1 : 0,
       patch.signature_path ?? null,

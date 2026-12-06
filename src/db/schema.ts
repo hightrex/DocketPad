@@ -1,12 +1,18 @@
 /**
- * Immutable DDL statements and security PRAGMAs for DocketPad's encrypted local SQLite database.
+ * Immutable DDL statements, versioned migrations, and security PRAGMAs
+ * for DocketPad's encrypted local SQLite database.
  * Zero dynamic string interpolation.
  */
 
 export const PRAGMA_CIPHER_VERSION = 'PRAGMA cipher_version;';
+export const SQL_VERIFY_KEY_INTEGRITY = 'SELECT count(*) AS table_count FROM sqlite_master;';
 export const PRAGMA_JOURNAL_WAL = 'PRAGMA journal_mode = WAL;';
 export const PRAGMA_SECURE_DELETE_ON = 'PRAGMA secure_delete = ON;';
+export const PRAGMA_TEMP_STORE_MEMORY = 'PRAGMA temp_store = MEMORY;';
+export const PRAGMA_TRUSTED_SCHEMA_OFF = 'PRAGMA trusted_schema = OFF;';
 export const PRAGMA_FOREIGN_KEYS_ON = 'PRAGMA foreign_keys = ON;';
+export const PRAGMA_GET_USER_VERSION = 'PRAGMA user_version;';
+export const PRAGMA_WAL_CHECKPOINT_TRUNCATE = 'PRAGMA wal_checkpoint(TRUNCATE);';
 
 export const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS business_profile (
@@ -21,7 +27,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     acc TEXT,
     logo_path TEXT,
     next_invoice_num INTEGER NOT NULL DEFAULT 1 CHECK (next_invoice_num >= 1),
-    default_markup_pct INTEGER NOT NULL DEFAULT 0,
+    default_markup_pct INTEGER NOT NULL DEFAULT 0 CHECK (default_markup_pct >= 0),
     biometric_lock_enabled INTEGER NOT NULL DEFAULT 0 CHECK (biometric_lock_enabled IN (0, 1))
   );`,
 
@@ -53,10 +59,10 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     type TEXT NOT NULL CHECK (type IN ('labour', 'part', 'callout', 'allowance')),
     description TEXT NOT NULL,
     qty REAL NOT NULL CHECK (qty >= 0),
-    unit_price_cents INTEGER NOT NULL,
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
     is_tax_inclusive INTEGER NOT NULL CHECK (is_tax_inclusive IN (0, 1)),
     gst_applicable INTEGER NOT NULL CHECK (gst_applicable IN (0, 1)),
-    cost_price_cents INTEGER
+    cost_price_cents INTEGER CHECK (cost_price_cents IS NULL OR cost_price_cents >= 0)
   );`,
 
   `CREATE INDEX IF NOT EXISTS idx_line_items_job_id ON line_items(job_id);`,
@@ -79,10 +85,10 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     doc_type TEXT NOT NULL CHECK (doc_type IN ('quote', 'invoice', 'credit_note')),
     doc_number TEXT NOT NULL UNIQUE,
     status TEXT NOT NULL CHECK (status IN ('draft', 'sent', 'partial', 'paid', 'void')),
-    subtotal_cents INTEGER NOT NULL,
-    gst_cents INTEGER NOT NULL,
-    total_cents INTEGER NOT NULL,
-    amount_paid_cents INTEGER NOT NULL DEFAULT 0,
+    subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
+    gst_cents INTEGER NOT NULL CHECK (gst_cents >= 0),
+    total_cents INTEGER NOT NULL CHECK (total_cents >= 0 AND total_cents = subtotal_cents + gst_cents),
+    amount_paid_cents INTEGER NOT NULL DEFAULT 0 CHECK (amount_paid_cents >= 0),
     signature_path TEXT,
     issued_at TEXT,
     paid_at TEXT
@@ -96,4 +102,20 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     name TEXT NOT NULL,
     items_json TEXT NOT NULL
   );`,
+];
+
+export interface SchemaMigration {
+  readonly version: number;
+  readonly statements: readonly string[];
+  readonly setUserVersionSql: string;
+}
+
+export const LATEST_SCHEMA_VERSION = 1;
+
+export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
+  {
+    version: 1,
+    statements: SCHEMA_STATEMENTS,
+    setUserVersionSql: 'PRAGMA user_version = 1;',
+  },
 ];

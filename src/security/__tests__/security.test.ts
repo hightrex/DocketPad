@@ -1,3 +1,9 @@
+import type { AndroidManifest, InfoPlist } from '@expo/config-plugins';
+
+import {
+  applyAndroidSecurityManifest,
+  applyIosSecurityPlist,
+} from '../../../plugins/withHardenedSecurity';
 import {
   assertValidHexKey,
   buildRawHexKeyPragma,
@@ -9,7 +15,7 @@ import {
   scrubPiiString,
 } from '../index';
 
-describe('Security Utilities: Key Validation, Lifecycle & Zero-PII Logger', () => {
+describe('Security Utilities: Key Validation, Lifecycle, Zero-PII Logger & Native Manifest Hardening', () => {
   describe('256-bit Raw Hex Key Validator & First-Launch Provisioning', () => {
     it('encodes 32 random bytes into a strict 64-char hex key and builds raw key PRAGMA', () => {
       const bytes = new Uint8Array(32);
@@ -84,9 +90,11 @@ describe('Security Utilities: Key Validation, Lifecycle & Zero-PII Logger', () =
       expect(errorSpy).not.toHaveBeenCalled();
     });
 
-    it('rejects forbidden PII context keys (ABN, client name, phone, bank BSB/account, PayID, keys)', () => {
+    it('rejects forbidden PII & credential context keys (ABN, TFN, client name, phone, bank BSB/account, PayID, PIN, passphrase, keys)', () => {
       const forbiddenKeys = [
         'abn',
+        'tfn',
+        'taxFileNumber',
         'name',
         'clientName',
         'client_name',
@@ -98,6 +106,10 @@ describe('Security Utilities: Key Validation, Lifecycle & Zero-PII Logger', () =
         'accountNumber',
         'payid',
         'dbKey',
+        'pin',
+        'passphrase',
+        'password',
+        'authToken',
       ];
 
       for (const forbiddenKey of forbiddenKeys) {
@@ -107,18 +119,19 @@ describe('Security Utilities: Key Validation, Lifecycle & Zero-PII Logger', () =
       }
     });
 
-    it('scrubs ABNs, AU phones, BSBs, bank accounts, emails, and 64-char hex keys in __DEV__ mode', () => {
+    it('scrubs ABNs, spaced TFNs/bank accounts/cards, AU phones, BSBs, emails, and 64-char hex keys in __DEV__ mode', () => {
       globalWithDev.__DEV__ = true;
       const infoSpy = jest.spyOn(console, 'info').mockImplementation(() => undefined);
 
       const scrubbed = scrubPiiString(
-        'ABN 51 824 753 556 phone 0412 345 678 BSB 062-000 Acc 12345678 pay@tradie.com.au'
+        'ABN 51 824 753 556 TFN 123 456 789 Acc 1234 5678 phone 0412 345 678 BSB 062-000 pay@tradie.com.au'
       );
 
       expect(scrubbed).not.toContain('51 824 753 556');
+      expect(scrubbed).not.toContain('123 456 789');
+      expect(scrubbed).not.toContain('1234 5678');
       expect(scrubbed).not.toContain('0412 345 678');
       expect(scrubbed).not.toContain('062-000');
-      expect(scrubbed).not.toContain('12345678');
       expect(scrubbed).not.toContain('pay@tradie.com.au');
       expect(scrubbed).toContain(REDACTED_TOKEN);
 
@@ -127,6 +140,76 @@ describe('Security Utilities: Key Validation, Lifecycle & Zero-PII Logger', () =
         `[DocketPad] Sync check for ${REDACTED_TOKEN}`,
         { jobCount: 3 }
       );
+    });
+  });
+
+  describe('Native OS Manifest & Transport Hardening Plugin', () => {
+    it('disables iOS NSAllowsArbitraryLoads and USB file sharing, removing localhost exception in production', () => {
+      const devPlist = applyIosSecurityPlist(
+        {
+          NSAppTransportSecurity: { NSAllowsArbitraryLoads: true },
+        } as InfoPlist,
+        { isProduction: false }
+      );
+
+      expect(devPlist.UIFileSharingEnabled).toBe(false);
+      expect(devPlist.LSSupportsOpeningDocumentsInPlace).toBe(false);
+      expect(devPlist.NSAppTransportSecurity).toEqual({
+        NSAllowsArbitraryLoads: false,
+        NSExceptionDomains: {
+          localhost: { NSExceptionAllowsInsecureHTTPLoads: true },
+        },
+      });
+
+      const prodPlist = applyIosSecurityPlist(
+        {
+          NSAppTransportSecurity: { NSAllowsArbitraryLoads: true },
+        } as InfoPlist,
+        { isProduction: true }
+      );
+
+      expect(prodPlist.NSAppTransportSecurity).toEqual({
+        NSAllowsArbitraryLoads: false,
+      });
+    });
+
+    it('enforces Android allowBackup=false & usesCleartextTraffic=false with tools:replace, and removes INTERNET in production', () => {
+      const baseManifest: AndroidManifest = {
+        manifest: {
+          $: {
+            'xmlns:android': 'http://schemas.android.com/apk/res/android',
+            package: 'au.com.docketpad.app',
+          },
+          queries: [],
+          'uses-permission': [
+            { $: { 'android:name': 'android.permission.INTERNET' } },
+            { $: { 'android:name': 'android.permission.VIBRATE' } },
+          ],
+          application: [
+            {
+              $: {
+                'android:name': '.MainApplication',
+                'android:allowBackup': 'true',
+              },
+            },
+          ],
+        },
+      };
+
+      const prodManifest = applyAndroidSecurityManifest(baseManifest, {
+        isProduction: true,
+      });
+
+      const mainApp = prodManifest.manifest.application?.[0]?.$;
+      expect(mainApp?.['android:allowBackup']).toBe('false');
+      expect(mainApp?.['android:usesCleartextTraffic']).toBe('false');
+      expect(mainApp?.['tools:replace']).toContain('android:allowBackup');
+      expect(mainApp?.['tools:replace']).toContain('android:usesCleartextTraffic');
+
+      const internetPerm = prodManifest.manifest['uses-permission']?.find(
+        (p) => p.$['android:name'] === 'android.permission.INTERNET'
+      );
+      expect(internetPerm?.$['tools:node']).toBe('remove');
     });
   });
 });

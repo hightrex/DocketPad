@@ -5,19 +5,28 @@ import * as path from 'path';
 import {
   bootstrapEncryptedConnection,
   businessProfileQueries,
+  checkpointDatabaseWal,
   clientQueries,
   createRepositories,
   DatabaseExecutor,
+  DatabaseIntegrityError,
+  DatabaseMigrationError,
   documentQueries,
   jobQueries,
+  LATEST_SCHEMA_VERSION,
   lineItemQueries,
   ParameterizedQuery,
   photoQueries,
   PRAGMA_CIPHER_VERSION,
   PRAGMA_FOREIGN_KEYS_ON,
+  PRAGMA_GET_USER_VERSION,
   PRAGMA_JOURNAL_WAL,
   PRAGMA_SECURE_DELETE_ON,
+  PRAGMA_TEMP_STORE_MEMORY,
+  PRAGMA_TRUSTED_SCHEMA_OFF,
+  PRAGMA_WAL_CHECKPOINT_TRUNCATE,
   quickKitQueries,
+  SQL_VERIFY_KEY_INTEGRITY,
   SqlBindScalar,
   SqlCipherUnavailableError,
 } from '../index';
@@ -186,7 +195,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       ]);
     });
 
-    it('enforces integer cents in query builders and rejects float dollars', () => {
+    it('enforces non-negative integer cents, finite non-negative qty, and document subtotal+gst=total invariants', () => {
       expect(() =>
         lineItemQueries.insert({
           id: 'li-1',
@@ -200,6 +209,51 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
           cost_price_cents: 2000,
         })
       ).toThrow(TypeError);
+
+      expect(() =>
+        lineItemQueries.insert({
+          id: 'li-2',
+          job_id: 'job-1',
+          type: 'part',
+          description: 'Negative unit price',
+          qty: 1,
+          unit_price_cents: -100,
+          is_tax_inclusive: true,
+          gst_applicable: true,
+          cost_price_cents: null,
+        })
+      ).toThrow(RangeError);
+
+      expect(() =>
+        lineItemQueries.insert({
+          id: 'li-3',
+          job_id: 'job-1',
+          type: 'labour',
+          description: 'Negative qty',
+          qty: -1.5,
+          unit_price_cents: 10000,
+          is_tax_inclusive: false,
+          gst_applicable: true,
+          cost_price_cents: null,
+        })
+      ).toThrow(RangeError);
+
+      expect(() =>
+        documentQueries.insert({
+          id: 'doc-1',
+          job_id: 'job-1',
+          doc_type: 'invoice',
+          doc_number: 'INV-0001',
+          status: 'draft',
+          subtotal_cents: 10000,
+          gst_cents: 1000,
+          total_cents: 12000, // Mismatched total!
+          amount_paid_cents: 0,
+          signature_path: null,
+          issued_at: null,
+          paid_at: null,
+        })
+      ).toThrow(RangeError);
     });
 
     it('contains zero template-literal SQL interpolation (${) or sqlcipher_export calls across /src/db production files', () => {
@@ -228,7 +282,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
     });
   });
 
-  describe('Hardened SQLCipher Connection Bootstrap & Repositories', () => {
+  describe('Hardened SQLCipher Connection Bootstrap, Migrations, WAL Checkpoint & Repositories', () => {
     const VALID_64_HEX_KEY =
       '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -239,6 +293,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
         runAsync: jest.fn(async () => ({ changes: 0, lastInsertRowId: 0 })),
         getFirstAsync: jest.fn(async () => null),
         getAllAsync: jest.fn(async () => []),
+        withTransactionAsync: jest.fn(async (task) => task(unencryptedMockExecutor)),
         closeAsync: jest.fn(async () => {
           closed = true;
         }),
@@ -252,8 +307,37 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       expect(unencryptedMockExecutor.execAsync).not.toHaveBeenCalled();
     });
 
-    it('verifies cipher_version first, unlocks with raw hex key x\'...\', and enables WAL + secure_delete', async () => {
+    it('throws DatabaseIntegrityError and closes DB if Page-1 HMAC/header verification fails after PRAGMA key', async () => {
+      let closed = false;
+      const corruptedMockExecutor: DatabaseExecutor = {
+        execAsync: async () => undefined,
+        runAsync: async () => ({ changes: 0, lastInsertRowId: 0 }),
+        async getFirstAsync<T>(sql: string): Promise<T | null> {
+          if (sql === PRAGMA_CIPHER_VERSION) {
+            return { cipher_version: '4.5.6 community' } as unknown as T;
+          }
+          if (sql === SQL_VERIFY_KEY_INTEGRITY) {
+            throw new Error('SQLITE_NOTADB: file is not a database');
+          }
+          return null;
+        },
+        getAllAsync: async () => [],
+        withTransactionAsync: async (task) => task(corruptedMockExecutor),
+        closeAsync: async () => {
+          closed = true;
+        },
+      };
+
+      await expect(
+        bootstrapEncryptedConnection(corruptedMockExecutor, VALID_64_HEX_KEY)
+      ).rejects.toThrow(DatabaseIntegrityError);
+
+      expect(closed).toBe(true);
+    });
+
+    it('verifies cipher_version & Page-1 HMAC, sets hardened PRAGMAs, and runs versioned migrations in a transaction', async () => {
       const callLog: string[] = [];
+      let transactionCount = 0;
 
       const sqlCipherMockExecutor: DatabaseExecutor = {
         async execAsync(sql: string): Promise<void> {
@@ -267,10 +351,24 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
           if (sql === PRAGMA_CIPHER_VERSION) {
             return { cipher_version: '4.5.6 community' } as unknown as T;
           }
+          if (sql === SQL_VERIFY_KEY_INTEGRITY) {
+            return { table_count: 0 } as unknown as T;
+          }
+          if (sql === PRAGMA_GET_USER_VERSION) {
+            return { user_version: 0 } as unknown as T;
+          }
           return null;
         },
         async getAllAsync<T>(): Promise<T[]> {
           return [];
+        },
+        async withTransactionAsync(
+          task: (tx: DatabaseExecutor) => Promise<void>
+        ): Promise<void> {
+          transactionCount += 1;
+          callLog.push('BEGIN_EXCLUSIVE_TX');
+          await task(sqlCipherMockExecutor);
+          callLog.push('COMMIT_EXCLUSIVE_TX');
         },
         async closeAsync(): Promise<void> {
           callLog.push('CLOSE');
@@ -283,11 +381,91 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       );
 
       expect(version).toBe('4.5.6 community');
+      expect(transactionCount).toBe(1);
       expect(callLog[0]).toBe(PRAGMA_CIPHER_VERSION);
       expect(callLog[1]).toBe(`PRAGMA key = "x'${VALID_64_HEX_KEY}'";`);
-      expect(callLog[2]).toBe(PRAGMA_JOURNAL_WAL);
-      expect(callLog[3]).toBe(PRAGMA_SECURE_DELETE_ON);
-      expect(callLog[4]).toBe(PRAGMA_FOREIGN_KEYS_ON);
+      expect(callLog[2]).toBe(SQL_VERIFY_KEY_INTEGRITY);
+      expect(callLog[3]).toBe(PRAGMA_JOURNAL_WAL);
+      expect(callLog[4]).toBe(PRAGMA_SECURE_DELETE_ON);
+      expect(callLog[5]).toBe(PRAGMA_TEMP_STORE_MEMORY);
+      expect(callLog[6]).toBe(PRAGMA_TRUSTED_SCHEMA_OFF);
+      expect(callLog[7]).toBe(PRAGMA_FOREIGN_KEYS_ON);
+      expect(callLog[8]).toBe(PRAGMA_GET_USER_VERSION);
+      expect(callLog[9]).toBe('BEGIN_EXCLUSIVE_TX');
+      expect(callLog).toContain('PRAGMA user_version = 1;');
+      expect(callLog[callLog.length - 1]).toBe('COMMIT_EXCLUSIVE_TX');
+    });
+
+    it('skips DDL migrations when user_version equals LATEST_SCHEMA_VERSION and rejects newer unknown schema versions', async () => {
+      let txCalled = false;
+      const upToDateExecutor: DatabaseExecutor = {
+        execAsync: async () => undefined,
+        runAsync: async () => ({ changes: 0, lastInsertRowId: 0 }),
+        getFirstAsync: async <T>(sql: string): Promise<T | null> => {
+          if (sql === PRAGMA_CIPHER_VERSION) {
+            return { cipher_version: '4.5.6 community' } as unknown as T;
+          }
+          if (sql === SQL_VERIFY_KEY_INTEGRITY) {
+            return { table_count: 7 } as unknown as T;
+          }
+          if (sql === PRAGMA_GET_USER_VERSION) {
+            return { user_version: LATEST_SCHEMA_VERSION } as unknown as T;
+          }
+          return null;
+        },
+        getAllAsync: async () => [],
+        withTransactionAsync: async (task) => {
+          txCalled = true;
+          await task(upToDateExecutor);
+        },
+        closeAsync: async () => undefined,
+      };
+
+      await bootstrapEncryptedConnection(upToDateExecutor, VALID_64_HEX_KEY);
+      expect(txCalled).toBe(false);
+
+      // Future schema downgrade protection
+      let closedOnDowngrade = false;
+      const newerDbExecutor: DatabaseExecutor = {
+        ...upToDateExecutor,
+        getFirstAsync: async <T>(sql: string): Promise<T | null> => {
+          if (sql === PRAGMA_CIPHER_VERSION) {
+            return { cipher_version: '4.5.6 community' } as unknown as T;
+          }
+          if (sql === SQL_VERIFY_KEY_INTEGRITY) {
+            return { table_count: 8 } as unknown as T;
+          }
+          if (sql === PRAGMA_GET_USER_VERSION) {
+            return { user_version: LATEST_SCHEMA_VERSION + 10 } as unknown as T;
+          }
+          return null;
+        },
+        closeAsync: async () => {
+          closedOnDowngrade = true;
+        },
+      };
+
+      await expect(
+        bootstrapEncryptedConnection(newerDbExecutor, VALID_64_HEX_KEY)
+      ).rejects.toThrow(DatabaseMigrationError);
+      expect(closedOnDowngrade).toBe(true);
+    });
+
+    it('executes PRAGMA wal_checkpoint(TRUNCATE) via checkpointDatabaseWal', async () => {
+      const executedSql: string[] = [];
+      const mockExecutor: DatabaseExecutor = {
+        execAsync: async (sql) => {
+          executedSql.push(sql);
+        },
+        runAsync: async () => ({ changes: 0, lastInsertRowId: 0 }),
+        getFirstAsync: async () => null,
+        getAllAsync: async () => [],
+        withTransactionAsync: async (task) => task(mockExecutor),
+        closeAsync: async () => undefined,
+      };
+
+      await checkpointDatabaseWal(mockExecutor);
+      expect(executedSql).toEqual([PRAGMA_WAL_CHECKPOINT_TRUNCATE]);
     });
 
     it('maps boolean <-> integer fields properly through typed repositories without string interpolation', async () => {
@@ -315,6 +493,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
             biometric_lock_enabled: 0,
           }) as unknown as T,
         getAllAsync: async () => [],
+        withTransactionAsync: async (task) => task(mockExecutor),
         closeAsync: async () => undefined,
       };
 

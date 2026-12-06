@@ -131,5 +131,6 @@ export interface DatabaseExecutor {
   runAsync(sql: string, params: readonly SqlBindScalar[]): Promise<SqlRunSummary>;
   getFirstAsync<T>(sql: string, params: readonly SqlBindScalar[]): Promise<T | null>;
   getAllAsync<T>(sql: string, params: readonly SqlBindScalar[]): Promise<T[]>;
+  withTransactionAsync(task: (tx: DatabaseExecutor) => Promise<void>): Promise<void>;
   closeAsync(): Promise<void>;
 }

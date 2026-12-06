@@ -1,22 +1,42 @@
 import * as SQLite from 'expo-sqlite';
 
 import { getOrCreateDatabaseKey } from '../security/dbKey';
-import { bootstrapEncryptedConnection } from './bootstrap';
+import { bootstrapEncryptedConnection, checkpointDatabaseWal } from './bootstrap';
 import { createRepositories, DocketPadRepositories } from './repositories';
 import { DatabaseExecutor, SqlBindScalar, SqlRunSummary } from './types';
 
 const DATABASE_FILENAME = 'docketpad.db';
 
-function createExpoSqliteAdapter(rawDb: SQLite.SQLiteDatabase): DatabaseExecutor {
+interface SqliteConnectionLike {
+  execAsync(source: string): Promise<void>;
+  runAsync(
+    source: string,
+    params: SQLite.SQLiteBindParams
+  ): Promise<SQLite.SQLiteRunResult>;
+  getFirstAsync<T>(
+    source: string,
+    params: SQLite.SQLiteBindParams
+  ): Promise<T | null>;
+  getAllAsync<T>(
+    source: string,
+    params: SQLite.SQLiteBindParams
+  ): Promise<T[]>;
+}
+
+function createScopedAdapter(
+  conn: SqliteConnectionLike,
+  rootDb: SQLite.SQLiteDatabase,
+  insideTransaction: boolean
+): DatabaseExecutor {
   return {
     async execAsync(sql: string): Promise<void> {
-      await rawDb.execAsync(sql);
+      await conn.execAsync(sql);
     },
     async runAsync(
       sql: string,
       params: readonly SqlBindScalar[]
     ): Promise<SqlRunSummary> {
-      const result = await rawDb.runAsync(sql, [...params]);
+      const result = await conn.runAsync(sql, [...params]);
       return {
         changes: result.changes,
         lastInsertRowId: result.lastInsertRowId,
@@ -26,24 +46,41 @@ function createExpoSqliteAdapter(rawDb: SQLite.SQLiteDatabase): DatabaseExecutor
       sql: string,
       params: readonly SqlBindScalar[]
     ): Promise<T | null> {
-      return rawDb.getFirstAsync<T>(sql, [...params]);
+      return conn.getFirstAsync<T>(sql, [...params]);
     },
     async getAllAsync<T>(
       sql: string,
       params: readonly SqlBindScalar[]
     ): Promise<T[]> {
-      return rawDb.getAllAsync<T>(sql, [...params]);
+      return conn.getAllAsync<T>(sql, [...params]);
+    },
+    async withTransactionAsync(
+      task: (tx: DatabaseExecutor) => Promise<void>
+    ): Promise<void> {
+      if (insideTransaction) {
+        await task(createScopedAdapter(conn, rootDb, true));
+        return;
+      }
+      await rootDb.withExclusiveTransactionAsync(async (txn) => {
+        const txExecutor = createScopedAdapter(txn, rootDb, true);
+        await task(txExecutor);
+      });
     },
     async closeAsync(): Promise<void> {
-      await rawDb.closeAsync();
+      await rootDb.closeAsync();
     },
   };
+}
+
+function createExpoSqliteAdapter(rawDb: SQLite.SQLiteDatabase): DatabaseExecutor {
+  return createScopedAdapter(rawDb, rawDb, false);
 }
 
 export interface EncryptedDatabaseHandle {
   readonly executor: DatabaseExecutor;
   readonly repositories: DocketPadRepositories;
   readonly cipherVersion: string;
+  checkpointAsync(): Promise<void>;
 }
 
 let activeHandlePromise: Promise<EncryptedDatabaseHandle> | null = null;
@@ -51,8 +88,9 @@ let activeHandlePromise: Promise<EncryptedDatabaseHandle> | null = null;
 /**
  * Opens and initializes the SQLCipher-encrypted DocketPad database singleton.
  * - Verifies `PRAGMA cipher_version;` is non-empty before reading/writing pages (throws fatal error otherwise).
- * - Unlocks using the hardware-backed 64-char raw hex key (`PRAGMA key = "x'...'";`).
- * - Enables `journal_mode = WAL`, `secure_delete = ON`, and `foreign_keys = ON`.
+ * - Unlocks using the hardware-backed 64-char raw hex key (`PRAGMA key = "x'...'";`) and verifies Page-1 HMAC.
+ * - Enables `journal_mode = WAL`, `secure_delete = ON`, `temp_store = MEMORY`, `trusted_schema = OFF`, and `foreign_keys = ON`.
+ * - Applies atomic versioned migrations via `PRAGMA user_version`.
  */
 export async function getEncryptedDatabase(): Promise<EncryptedDatabaseHandle> {
   if (activeHandlePromise !== null) {
@@ -71,6 +109,9 @@ export async function getEncryptedDatabase(): Promise<EncryptedDatabaseHandle> {
         executor,
         repositories,
         cipherVersion,
+        async checkpointAsync(): Promise<void> {
+          await checkpointDatabaseWal(executor);
+        },
       };
     } catch (err) {
       activeHandlePromise = null;
@@ -82,7 +123,19 @@ export async function getEncryptedDatabase(): Promise<EncryptedDatabaseHandle> {
 }
 
 /**
- * Closes the active database connection and resets the singleton handle.
+ * Flushes and truncates the active WAL file if the database is open.
+ * Recommended to invoke when the app transitions to background.
+ */
+export async function checkpointEncryptedDatabase(): Promise<void> {
+  if (activeHandlePromise === null) {
+    return;
+  }
+  const handle = await activeHandlePromise;
+  await handle.checkpointAsync();
+}
+
+/**
+ * Checkpoints/truncates the WAL file, closes the active database connection, and resets the singleton handle.
  */
 export async function closeEncryptedDatabase(): Promise<void> {
   if (activeHandlePromise === null) {
@@ -90,5 +143,10 @@ export async function closeEncryptedDatabase(): Promise<void> {
   }
   const handle = await activeHandlePromise;
   activeHandlePromise = null;
+  try {
+    await handle.checkpointAsync();
+  } catch {
+    // Proceed to close connection even if checkpoint encounters a busy reader.
+  }
   await handle.executor.closeAsync();
 }
