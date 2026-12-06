@@ -494,20 +494,23 @@ export const photoQueries = {
 const SQL_INSERT_DOCUMENT = `INSERT INTO documents (
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
-  signature_path, issued_at, paid_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`;
+  signature_path, issued_at, paid_at,
+  related_document_id, lines_snapshot_json, void_reason, voided_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`;
 
 const SQL_GET_DOCUMENT_BY_ID = `SELECT
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
-  signature_path, issued_at, paid_at
+  signature_path, issued_at, paid_at,
+  related_document_id, lines_snapshot_json, void_reason, voided_at
 FROM documents
 WHERE id = ?;`;
 
 const SQL_LIST_DOCUMENTS_BY_JOB = `SELECT
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
-  signature_path, issued_at, paid_at
+  signature_path, issued_at, paid_at,
+  related_document_id, lines_snapshot_json, void_reason, voided_at
 FROM documents
 WHERE job_id = ?
 ORDER BY rowid DESC;`;
@@ -515,7 +518,8 @@ ORDER BY rowid DESC;`;
 const SQL_LIST_DOCUMENTS_BY_STATUS = `SELECT
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
-  signature_path, issued_at, paid_at
+  signature_path, issued_at, paid_at,
+  related_document_id, lines_snapshot_json, void_reason, voided_at
 FROM documents
 WHERE status = ?
 ORDER BY rowid DESC;`;
@@ -530,7 +534,11 @@ const SQL_UPDATE_DOCUMENT = `UPDATE documents SET
   amount_paid_cents = CASE WHEN ? = 1 THEN ? ELSE amount_paid_cents END,
   signature_path = CASE WHEN ? = 1 THEN ? ELSE signature_path END,
   issued_at = CASE WHEN ? = 1 THEN ? ELSE issued_at END,
-  paid_at = CASE WHEN ? = 1 THEN ? ELSE paid_at END
+  paid_at = CASE WHEN ? = 1 THEN ? ELSE paid_at END,
+  related_document_id = CASE WHEN ? = 1 THEN ? ELSE related_document_id END,
+  lines_snapshot_json = CASE WHEN ? = 1 THEN ? ELSE lines_snapshot_json END,
+  void_reason = CASE WHEN ? = 1 THEN ? ELSE void_reason END,
+  voided_at = CASE WHEN ? = 1 THEN ? ELSE voided_at END
 WHERE id = ?;`;
 
 const SQL_DELETE_DOCUMENT = `DELETE FROM documents WHERE id = ?;`;
@@ -570,6 +578,10 @@ export const documentQueries = {
       doc.signature_path,
       doc.issued_at,
       doc.paid_at,
+      doc.related_document_id,
+      doc.lines_snapshot_json,
+      doc.void_reason,
+      doc.voided_at,
     ]);
   },
 
@@ -586,15 +598,25 @@ export const documentQueries = {
   },
 
   update(id: string, patch: DocumentPatch): ParameterizedQuery {
-    if (
-      patch.subtotal_cents !== undefined &&
-      patch.gst_cents !== undefined &&
-      patch.total_cents !== undefined &&
-      patch.total_cents !== patch.subtotal_cents + patch.gst_cents
-    ) {
-      throw new RangeError(
-        `Document total_cents (${patch.total_cents}) must equal subtotal_cents (${patch.subtotal_cents}) + gst_cents (${patch.gst_cents}).`
-      );
+    const hasAnyTotalField =
+      patch.subtotal_cents !== undefined ||
+      patch.gst_cents !== undefined ||
+      patch.total_cents !== undefined;
+    if (hasAnyTotalField) {
+      if (
+        patch.subtotal_cents === undefined ||
+        patch.gst_cents === undefined ||
+        patch.total_cents === undefined
+      ) {
+        throw new RangeError(
+          'Updating document totals requires subtotal_cents, gst_cents, and total_cents together.'
+        );
+      }
+      if (patch.total_cents !== patch.subtotal_cents + patch.gst_cents) {
+        throw new RangeError(
+          `Document total_cents (${patch.total_cents}) must equal subtotal_cents (${patch.subtotal_cents}) + gst_cents (${patch.gst_cents}).`
+        );
+      }
     }
 
     return buildParameterizedQuery(SQL_UPDATE_DOCUMENT, [
@@ -626,6 +648,14 @@ export const documentQueries = {
       patch.issued_at ?? null,
       patch.paid_at !== undefined ? 1 : 0,
       patch.paid_at ?? null,
+      patch.related_document_id !== undefined ? 1 : 0,
+      patch.related_document_id ?? null,
+      patch.lines_snapshot_json !== undefined ? 1 : 0,
+      patch.lines_snapshot_json ?? null,
+      patch.void_reason !== undefined ? 1 : 0,
+      patch.void_reason ?? null,
+      patch.voided_at !== undefined ? 1 : 0,
+      patch.voided_at ?? null,
       id,
     ]);
   },

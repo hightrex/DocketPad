@@ -15,6 +15,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { checkpointEncryptedDatabase } from '../src/db/client';
 import { logger, syncAppSwitcherPrivacyGuard } from '../src/security';
+import { purgeExpoExportCache } from '../src/security/expoCachePurge';
 import { DocketPadProvider, useDocketPad } from '../src/state/DocketPadContext';
 import { FIELD_COLORS } from '../src/theme/tokens';
 
@@ -38,13 +39,23 @@ function RootNavigator(): React.JSX.Element {
     );
   }, [isReady, privacyEnabled]);
 
-  // Flush & truncate encrypted SQLite WAL on backgrounding and track AppState for privacy curtain.
+  // Sweep stale temp export PDFs on cold app launch.
+  useEffect(() => {
+    purgeExpoExportCache('cold_launch').catch(() => {
+      logger.warn('Failed to purge temp export cache on cold launch');
+    });
+  }, []);
+
+  // Flush & truncate encrypted SQLite WAL and sweep stale export PDFs on backgrounding.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
       setAppState(nextState);
       if (nextState === 'background') {
         checkpointEncryptedDatabase().catch(() => {
           logger.warn('Failed to checkpoint encrypted DB on background');
+        });
+        purgeExpoExportCache('background').catch(() => {
+          logger.warn('Failed to purge temp export cache on background');
         });
       }
     });

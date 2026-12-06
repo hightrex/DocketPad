@@ -25,13 +25,20 @@ export function bytesToHexKey(bytes: Uint8Array): string {
       `Invalid random key byte length: expected ${EXPECTED_KEY_BYTE_LENGTH}, received ${bytes.byteLength}`
     );
   }
+  let allZero = true;
   let hex = '';
   for (let i = 0; i < bytes.length; i += 1) {
     const byte = bytes[i];
     if (byte === undefined) {
       throw new Error('Unexpected undefined byte while encoding database key.');
     }
+    if (byte !== 0) {
+      allZero = false;
+    }
     hex += byte.toString(16).padStart(2, '0');
+  }
+  if (allZero) {
+    throw new Error('CSPRNG failure: refusing all-zero 256-bit key.');
   }
   return hex;
 }
@@ -71,8 +78,13 @@ export async function resolveOrCreateHexKey(
   }
 
   const randomBytes = await getRandomBytesAsync(EXPECTED_KEY_BYTE_LENGTH);
-  const newHexKey = bytesToHexKey(randomBytes);
-  assertValidHexKey(newHexKey);
+  let newHexKey = '';
+  try {
+    newHexKey = bytesToHexKey(randomBytes);
+    assertValidHexKey(newHexKey);
+  } finally {
+    randomBytes.fill(0);
+  }
 
   await store.setItemAsync(storageAccount, newHexKey);
   return newHexKey;

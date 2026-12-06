@@ -1,8 +1,10 @@
+import * as Linking from 'expo-linking';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -14,6 +16,8 @@ import { FieldButton } from '../src/components';
 import type { DocumentRecord, Job, LineItem } from '../src/db';
 import {
   buildHomeRadarModel,
+  buildOverdueReminderMessage,
+  buildSmsUrl,
   formatCentsToDollars,
   type HomeRadarModel,
   type RadarJobCard,
@@ -37,12 +41,15 @@ export default function HomeRadarScreen(): React.JSX.Element {
   const [radar, setRadar] = useState<HomeRadarModel>(EMPTY_RADAR);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const hasLoadedOnceRef = useRef(false);
 
   const loadRadar = useCallback(async () => {
     if (!repositories) {
       return;
     }
-    setLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     setLoadError(null);
     try {
       const [clients, activeJobs, quotedJobs, invoicedJobs] = await Promise.all([
@@ -83,6 +90,7 @@ export default function HomeRadarScreen(): React.JSX.Element {
       });
 
       setRadar(model);
+      hasLoadedOnceRef.current = true;
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to load job radar.'
@@ -112,6 +120,31 @@ export default function HomeRadarScreen(): React.JSX.Element {
 
   const businessTitle =
     profile && profile.name.trim().length > 0 ? profile.name : 'DOCKETPAD';
+
+  const handleSendOverdueReminder = useCallback(
+    async (card: RadarJobCard) => {
+      try {
+        const message = buildOverdueReminderMessage({
+          clientName: card.clientName,
+          docNumber: card.docNumber,
+          balanceDueCents: card.unpaidCents,
+          overdueDays: card.overdueDays,
+          payId: profile?.payid ?? null,
+          bsb: profile?.bsb ?? null,
+          acc: profile?.acc ?? null,
+        });
+        const smsUrl = buildSmsUrl(card.clientPhone, message, Platform.OS);
+        await Linking.openURL(smsUrl);
+      } catch (err) {
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to open SMS app for overdue reminder.'
+        );
+      }
+    },
+    [profile]
+  );
 
   return (
     <SafeAreaView style={styles.root}>
@@ -219,61 +252,69 @@ export default function HomeRadarScreen(): React.JSX.Element {
                 activeTab === 'unpaid' ? item.unpaidCents : item.totalCents;
               const notesPreview = item.job.notes?.trim() ?? '';
               return (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() =>
-                    router.push({
-                      pathname: '/job/[id]',
-                      params: { id: item.job.id },
-                    })
-                  }
-                  style={({ pressed }) => [
-                    styles.jobCard,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <View style={styles.jobCardTop}>
-                    <Text style={styles.clientName} numberOfLines={1}>
-                      {item.clientName}
-                    </Text>
-                    <Text style={styles.jobAmount}>
-                      {formatCentsToDollars(displayAmount)}
-                    </Text>
-                  </View>
+                <View style={styles.jobCard}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() =>
+                      router.push({
+                        pathname: '/job/[id]',
+                        params: { id: item.job.id },
+                      })
+                    }
+                    style={({ pressed }) => [pressed && styles.pressed]}
+                  >
+                    <View style={styles.jobCardTop}>
+                      <Text style={styles.clientName} numberOfLines={1}>
+                        {item.clientName}
+                      </Text>
+                      <Text style={styles.jobAmount}>
+                        {formatCentsToDollars(displayAmount)}
+                      </Text>
+                    </View>
 
-                  <View style={styles.jobCardBottom}>
-                    <Text style={styles.jobMeta} numberOfLines={1}>
-                      {item.docNumber
-                        ? `${item.docNumber} • `
-                        : ''}
-                      {notesPreview.length > 0
-                        ? notesPreview
-                        : 'Tap to open workspace, photos & parts'}
-                    </Text>
+                    <View style={styles.jobCardBottom}>
+                      <Text style={styles.jobMeta} numberOfLines={1}>
+                        {item.docNumber
+                          ? `${item.docNumber} • `
+                          : ''}
+                        {notesPreview.length > 0
+                          ? notesPreview
+                          : 'Tap to open workspace, photos & parts'}
+                      </Text>
 
-                    {activeTab === 'unpaid' ? (
-                      <View
-                        style={[
-                          styles.overdueBadge,
-                          item.overdueDays >= 1
-                            ? styles.overdueBadgeDanger
-                            : styles.overdueBadgeToday,
-                        ]}
-                      >
-                        <Text
+                      {activeTab === 'unpaid' ? (
+                        <View
                           style={[
-                            styles.overdueBadgeText,
-                            item.overdueDays === 0 && styles.overdueTextDark,
+                            styles.overdueBadge,
+                            item.overdueDays >= 1
+                              ? styles.overdueBadgeDanger
+                              : styles.overdueBadgeToday,
                           ]}
                         >
-                          {item.overdueDays >= 1
-                            ? `${item.overdueDays}d OVERDUE`
-                            : 'DUE TODAY'}
-                        </Text>
-                      </View>
-                    ) : null}
-                  </View>
-                </Pressable>
+                          <Text
+                            style={[
+                              styles.overdueBadgeText,
+                              item.overdueDays === 0 && styles.overdueTextDark,
+                            ]}
+                          >
+                            {item.overdueDays >= 1
+                              ? `${item.overdueDays}d OVERDUE`
+                              : 'DUE TODAY'}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  </Pressable>
+
+                  {activeTab === 'unpaid' ? (
+                    <FieldButton
+                      label="SEND OVERDUE REMINDER"
+                      variant="outline"
+                      onPress={() => handleSendOverdueReminder(item)}
+                      style={styles.reminderBtn}
+                    />
+                  ) : null}
+                </View>
               );
             }}
           />
@@ -459,6 +500,11 @@ const styles = StyleSheet.create({
   },
   overdueTextDark: {
     color: FIELD_COLORS.blackText,
+  },
+  reminderBtn: {
+    marginTop: 10,
+    minHeight: 46,
+    paddingVertical: 8,
   },
   emptyState: {
     flex: 1,

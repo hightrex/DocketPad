@@ -26,6 +26,7 @@ import {
   PRAGMA_TRUSTED_SCHEMA_OFF,
   PRAGMA_WAL_CHECKPOINT_TRUNCATE,
   quickKitQueries,
+  SCHEMA_MIGRATIONS,
   SQL_VERIFY_KEY_INTEGRITY,
   SqlBindScalar,
   SqlCipherUnavailableError,
@@ -176,6 +177,10 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
         signature_path: HEX_INJECTION_PAYLOAD,
         issued_at: '2026-12-05T00:00:00.000Z',
         paid_at: null,
+        related_document_id: null,
+        lines_snapshot_json: null,
+        void_reason: null,
+        voided_at: null,
       });
       assertSafeParameterizedQuery(docQ, [
         INJECTION_PAYLOAD,
@@ -252,6 +257,10 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
           signature_path: null,
           issued_at: null,
           paid_at: null,
+          related_document_id: null,
+          lines_snapshot_json: null,
+          void_reason: null,
+          voided_at: null,
         })
       ).toThrow(RangeError);
     });
@@ -381,7 +390,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       );
 
       expect(version).toBe('4.5.6 community');
-      expect(transactionCount).toBe(1);
+      expect(transactionCount).toBe(SCHEMA_MIGRATIONS.length);
       expect(callLog[0]).toBe(PRAGMA_CIPHER_VERSION);
       expect(callLog[1]).toBe(`PRAGMA key = "x'${VALID_64_HEX_KEY}'";`);
       expect(callLog[2]).toBe(SQL_VERIFY_KEY_INTEGRITY);
@@ -393,6 +402,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       expect(callLog[8]).toBe(PRAGMA_GET_USER_VERSION);
       expect(callLog[9]).toBe('BEGIN_EXCLUSIVE_TX');
       expect(callLog).toContain('PRAGMA user_version = 1;');
+      expect(callLog).toContain('PRAGMA user_version = 2;');
       expect(callLog[callLog.length - 1]).toBe('COMMIT_EXCLUSIVE_TX');
     });
 

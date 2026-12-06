@@ -96,6 +96,13 @@ export interface DocumentRecord {
   signature_path: string | null;
   issued_at: string | null;
   paid_at: string | null;
+  /** Quote -> Invoice source link, or Credit Note -> credited Invoice link (schema v2). */
+  related_document_id: string | null;
+  /** Frozen JSON array of billed line items captured at issue time (schema v2). */
+  lines_snapshot_json: string | null;
+  /** Audit reason recorded when a document is voided (schema v2). */
+  void_reason: string | null;
+  voided_at: string | null;
 }
 
 export type DocumentPatch = Partial<Omit<DocumentRecord, 'id' | 'job_id'>>;

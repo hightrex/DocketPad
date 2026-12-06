@@ -18,14 +18,23 @@ const expoSecureStoreAdapter: KeyStoreAdapter = {
   },
 };
 
+let inFlightKeyPromise: Promise<string> | null = null;
+
 /**
  * Retrieves the existing 256-bit SQLCipher hex key from hardware-backed SecureStore,
  * or generates and persists a new cryptographically random 32-byte (64-hex-char) key on first launch.
+ * Serialized with an in-flight mutex so concurrent calls on first launch never race.
  */
 export async function getOrCreateDatabaseKey(): Promise<string> {
-  return resolveOrCreateHexKey(
+  if (inFlightKeyPromise !== null) {
+    return inFlightKeyPromise;
+  }
+  inFlightKeyPromise = resolveOrCreateHexKey(
     DB_KEY_STORAGE_ACCOUNT,
     expoSecureStoreAdapter,
     (byteCount) => Crypto.getRandomBytesAsync(byteCount)
-  );
+  ).finally(() => {
+    inFlightKeyPromise = null;
+  });
+  return inFlightKeyPromise;
 }

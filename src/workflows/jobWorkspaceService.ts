@@ -26,6 +26,7 @@ import {
   type ClientFormInput,
 } from '../domain';
 import {
+  assertSafeMediaFileDeletionPath,
   processAndSaveToSandbox,
   type ImageSourceInput,
   type PhotoSandboxRuntime,
@@ -336,6 +337,10 @@ export async function overwritePhotoWithMarkup(
   }
 
   if (existing.file_path !== saved.filePath) {
+    assertSafeMediaFileDeletionPath(
+      existing.file_path,
+      sandboxRuntime.documentDirectory
+    );
     await sandboxRuntime.deleteFileIdempotent(existing.file_path);
   }
 
@@ -359,6 +364,10 @@ export async function removeSandboxedPhoto(
   if (!existing) {
     return;
   }
+  assertSafeMediaFileDeletionPath(
+    existing.file_path,
+    sandboxRuntime.documentDirectory
+  );
   await repos.photos.deleteById(photoId);
   await repos.jobs.update(existing.job_id, { updated_at: nowIso });
   await sandboxRuntime.deleteFileIdempotent(existing.file_path);

@@ -1,5 +1,5 @@
 import * as Crypto from 'expo-crypto';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
@@ -36,6 +36,7 @@ import {
 } from '../../src/media/expoPhotoSandbox';
 import { useDocketPad } from '../../src/state/DocketPadContext';
 import { ERGONOMICS, FIELD_COLORS } from '../../src/theme/tokens';
+import { deleteJobLineItem } from '../../src/workflows/documentBuilderService';
 import {
   addReceiptMarkupLineItem,
   attachSandboxedPhotoToJob,
@@ -98,6 +99,7 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   const pendingJobCreationRef = useRef<Promise<string> | null>(null);
   const notesDirtyRef = useRef(false);
   const latestNotesRef = useRef('');
+  const hasLoadedOnceRef = useRef(false);
 
   const setResolvedJobId = useCallback((id: string) => {
     activeJobIdRef.current = id;
@@ -107,14 +109,17 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
     if (!repositories) {
       return;
     }
-    setLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     setBannerError(null);
     try {
       const allClients = await repositories.clients.listAll();
       setClients(allClients);
 
-      if (initialRouteId !== null) {
-        const job = await repositories.jobs.getById(initialRouteId);
+      const targetJobId = activeJobIdRef.current ?? initialRouteId;
+      if (targetJobId !== null) {
+        const job = await repositories.jobs.getById(targetJobId);
         if (!job) {
           setBannerError('Job could not be found in encrypted database.');
           setLoading(false);
@@ -127,16 +132,18 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         ]);
         activeJobIdRef.current = job.id;
         setJobStatus(job.status);
-        const loadedNotes = job.notes ?? '';
-        latestNotesRef.current = loadedNotes;
-        notesDirtyRef.current = false;
-        setNotes(loadedNotes);
+        if (!notesDirtyRef.current) {
+          const loadedNotes = job.notes ?? '';
+          latestNotesRef.current = loadedNotes;
+          setNotes(loadedNotes);
+        }
         setSelectedClient(jobClient);
         setPhotos(jobPhotos);
         setLineItems(jobItems);
-      } else if (allClients.length === 0) {
+      } else if (!hasLoadedOnceRef.current && allClients.length === 0) {
         setClientMode('create');
       }
+      hasLoadedOnceRef.current = true;
     } catch (err) {
       setBannerError(
         err instanceof Error ? err.message : 'Unable to load job workspace.'
@@ -146,11 +153,13 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
     }
   }, [repositories, initialRouteId]);
 
-  useEffect(() => {
-    if (isReady && repositories) {
-      loadWorkspace();
-    }
-  }, [isReady, repositories, loadWorkspace]);
+  useFocusEffect(
+    useCallback(() => {
+      if (isReady && repositories) {
+        loadWorkspace();
+      }
+    }, [isReady, repositories, loadWorkspace])
+  );
 
   useEffect(() => {
     return () => {
@@ -621,21 +630,64 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   };
 
   const handleDeleteLineItem = async (itemId: string) => {
-    if (!repositories) {
+    if (!executor || !repositories) {
       return;
     }
     try {
-      await repositories.lineItems.deleteById(itemId);
       if (activeJobIdRef.current !== null) {
-        await repositories.jobs.update(activeJobIdRef.current, {
-          updated_at: new Date().toISOString(),
+        await deleteJobLineItem(executor, repositories, {
+          lineItemId: itemId,
+          jobId: activeJobIdRef.current,
+          nowIso: new Date().toISOString(),
         });
+      } else {
+        await repositories.lineItems.deleteById(itemId);
       }
       setLineItems((prev) => prev.filter((item) => item.id !== itemId));
     } catch (err) {
       setBannerError(
         err instanceof Error ? err.message : 'Unable to remove line item.'
       );
+    }
+  };
+
+  const handleOpenBuilder = async () => {
+    if (!executor || !repositories) {
+      return;
+    }
+    setBusyAction('open-builder');
+    setBannerError(null);
+    setClientErrors({});
+    try {
+      if (notesSaveTimerRef.current) {
+        clearTimeout(notesSaveTimerRef.current);
+      }
+      const jobId = await ensureActiveJobId();
+      if (notesDirtyRef.current) {
+        notesDirtyRef.current = false;
+        await repositories.jobs.update(jobId, {
+          status: jobStatus,
+          notes: latestNotesRef.current,
+          updated_at: new Date().toISOString(),
+        });
+      }
+      router.push({
+        pathname: '/builder/[jobId]',
+        params: { jobId },
+      });
+    } catch (err) {
+      if (err instanceof FormValidationError) {
+        setClientErrors(err.fieldErrors);
+        setBannerError(err.message);
+      } else {
+        setBannerError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to open Quote / Invoice Builder.'
+        );
+      }
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -1146,18 +1198,35 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
                 </Text>
               </View>
             </View>
+
+            <FieldButton
+              label="OPEN QUOTE / INVOICE BUILDER →"
+              variant="primary"
+              loading={busyAction === 'open-builder'}
+              onPress={handleOpenBuilder}
+              style={styles.builderLaunchBtn}
+            />
           </View>
         </ScrollView>
 
         {/* Bottom Thumb-Zone Primary Action */}
         <View style={styles.bottomThumbZone}>
-          <FieldButton
-            label="SAVE JOB & RETURN TO RADAR"
-            variant="primary"
-            size="large"
-            loading={busyAction === 'save-job'}
-            onPress={handleSaveJobAndReturn}
-          />
+          <View style={styles.bottomActionRow}>
+            <FieldButton
+              label="QUOTE / INVOICE →"
+              variant="outline"
+              loading={busyAction === 'open-builder'}
+              onPress={handleOpenBuilder}
+              style={styles.flex}
+            />
+            <FieldButton
+              label="SAVE & RADAR"
+              variant="primary"
+              loading={busyAction === 'save-job'}
+              onPress={handleSaveJobAndReturn}
+              style={styles.flex}
+            />
+          </View>
         </View>
       </KeyboardAvoidingView>
 
@@ -1510,6 +1579,9 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: '900',
   },
+  builderLaunchBtn: {
+    marginTop: 12,
+  },
   bottomThumbZone: {
     paddingHorizontal: ERGONOMICS.SPACING_MD,
     paddingTop: ERGONOMICS.SPACING_SM,
@@ -1517,5 +1589,9 @@ const styles = StyleSheet.create({
     backgroundColor: FIELD_COLORS.bg,
     borderTopWidth: 1,
     borderTopColor: FIELD_COLORS.border,
+  },
+  bottomActionRow: {
+    flexDirection: 'row',
+    gap: 10,
   },
 });

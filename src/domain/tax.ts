@@ -38,6 +38,7 @@ export interface CalculateDocumentOptions {
   readonly gst_registered: boolean;
   readonly doc_type?: DocumentType;
   readonly amount_paid_cents?: number;
+  readonly credited_cents?: number;
   readonly current_status?: DocumentStatus;
 }
 
@@ -231,25 +232,29 @@ export function calculateLineItem(
 }
 
 /**
- * Computes partial/full payment balance and derived document status in integer cents.
+ * Computes partial/full payment balance (accounting for linked non-void credit notes)
+ * and derived document status in integer cents.
  */
 export function calculatePaymentSummary(
   totalCents: number,
   amountPaidCents: number,
-  currentStatus: DocumentStatus = 'sent'
+  currentStatus: DocumentStatus = 'sent',
+  creditedCents: number = 0
 ): PaymentSummary {
   assertNonNegativeIntegerCents(totalCents, 'totalCents');
   assertNonNegativeIntegerCents(amountPaidCents, 'amountPaidCents');
+  assertNonNegativeIntegerCents(creditedCents, 'creditedCents');
 
-  const balance_due_cents = Math.max(0, totalCents - amountPaidCents);
-  const overpaid_cents = Math.max(0, amountPaidCents - totalCents);
+  const settledCents = amountPaidCents + creditedCents;
+  const balance_due_cents = Math.max(0, totalCents - settledCents);
+  const overpaid_cents = Math.max(0, settledCents - totalCents);
 
   let derived_status: DocumentStatus;
   if (currentStatus === 'void') {
     derived_status = 'void';
-  } else if (totalCents > 0 && amountPaidCents >= totalCents) {
+  } else if (totalCents > 0 && settledCents >= totalCents) {
     derived_status = 'paid';
-  } else if (amountPaidCents > 0 && amountPaidCents < totalCents) {
+  } else if (amountPaidCents > 0 && settledCents < totalCents) {
     derived_status = 'partial';
   } else if (currentStatus === 'draft') {
     derived_status = 'draft';
@@ -275,9 +280,11 @@ export function calculateDocumentTotals(
 ): DocumentTaxSummary {
   const docType = options.doc_type ?? 'invoice';
   const amountPaidCents = options.amount_paid_cents ?? 0;
+  const creditedCents = options.credited_cents ?? 0;
   const currentStatus = options.current_status ?? 'draft';
 
   assertNonNegativeIntegerCents(amountPaidCents, 'amount_paid_cents');
+  assertNonNegativeIntegerCents(creditedCents, 'credited_cents');
 
   const calculatedLines = options.lines.map((line) =>
     calculateLineItem(line, options.gst_registered)
@@ -308,7 +315,8 @@ export function calculateDocumentTotals(
   const payment = calculatePaymentSummary(
     total_cents,
     amountPaidCents,
-    currentStatus
+    currentStatus,
+    creditedCents
   );
 
   return {

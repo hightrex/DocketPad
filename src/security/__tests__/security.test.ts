@@ -39,24 +39,30 @@ describe('Security Utilities: Key Validation, Lifecycle, Zero-PII Logger & Nativ
         },
       };
 
+      let capturedBuf: Uint8Array | null = null;
       const rng = async (len: number): Promise<Uint8Array> => {
         rngCalls += 1;
         const arr = new Uint8Array(len);
         arr.fill(0xab);
+        capturedBuf = arr;
         return arr;
       };
 
       const firstKey = await resolveOrCreateHexKey('master_key', store, rng);
       expect(firstKey).toBe('ab'.repeat(32));
       expect(rngCalls).toBe(1);
+      // Verify raw RNG buffer was zeroized in memory immediately after hex encoding
+      expect(capturedBuf).not.toBeNull();
+      expect(Array.from(capturedBuf!).every((b) => b === 0)).toBe(true);
 
       const secondKey = await resolveOrCreateHexKey('master_key', store, rng);
       expect(secondKey).toBe(firstKey);
       expect(rngCalls).toBe(1);
     });
 
-    it('rejects wrong byte lengths, non-hex characters, or injection attempts', () => {
+    it('rejects wrong byte lengths, all-zero CSPRNG output, non-hex characters, or injection attempts', () => {
       expect(() => bytesToHexKey(new Uint8Array(16))).toThrow();
+      expect(() => bytesToHexKey(new Uint8Array(32))).toThrow(/all-zero/);
       expect(() => assertValidHexKey('short')).toThrow();
       expect(() =>
         buildRawHexKeyPragma(
@@ -110,6 +116,13 @@ describe('Security Utilities: Key Validation, Lifecycle, Zero-PII Logger & Nativ
         'passphrase',
         'password',
         'authToken',
+        'notes',
+        'description',
+        'caption',
+        'html',
+        'sms',
+        'void_reason',
+        'filePath',
       ];
 
       for (const forbiddenKey of forbiddenKeys) {
@@ -202,8 +215,10 @@ describe('Security Utilities: Key Validation, Lifecycle, Zero-PII Logger & Nativ
 
       const mainApp = prodManifest.manifest.application?.[0]?.$;
       expect(mainApp?.['android:allowBackup']).toBe('false');
+      expect(mainApp?.['android:fullBackupContent']).toBe('false');
       expect(mainApp?.['android:usesCleartextTraffic']).toBe('false');
       expect(mainApp?.['tools:replace']).toContain('android:allowBackup');
+      expect(mainApp?.['tools:replace']).toContain('android:fullBackupContent');
       expect(mainApp?.['tools:replace']).toContain('android:usesCleartextTraffic');
 
       const internetPerm = prodManifest.manifest['uses-permission']?.find(

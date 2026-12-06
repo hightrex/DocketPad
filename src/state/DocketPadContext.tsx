@@ -14,7 +14,7 @@ import type {
 } from '../db';
 import { getEncryptedDatabase } from '../db/client';
 import type { BusinessProfileFormInput } from '../domain';
-import { logger } from '../security';
+import { logger, scrubPiiString } from '../security';
 import {
   saveOnboardingBusinessProfile,
   skipOnboardingBusinessProfile,
@@ -64,7 +64,7 @@ export function DocketPadProvider({
         }
         const message =
           err instanceof Error
-            ? err.message
+            ? scrubPiiString(err.message)
             : 'Unable to unlock encrypted local database.';
         setError(message);
         setIsReady(true);

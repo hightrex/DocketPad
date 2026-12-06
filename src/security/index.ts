@@ -26,3 +26,18 @@ export {
   syncAppSwitcherPrivacyGuard,
   type ScreenCaptureController,
 } from './screenPrivacy';
+export {
+  assertPathInsideExportCache,
+  BACKGROUND_SHARE_GRACE_MS,
+  buildExportPdfPath,
+  EXPORT_CACHE_SUBDIR,
+  getExportCacheDir,
+  getLastShareHandoffMs,
+  markShareHandoffStarted,
+  purgeExportCache,
+  resetShareHandoffState,
+  type ExportCacheFileEntry,
+  type ExportCacheFileSystem,
+  type PurgeExportCacheOptions,
+  type PurgeExportCacheResult,
+} from './cachePurge';

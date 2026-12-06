@@ -13,6 +13,7 @@ export type RadarTabKey = 'active' | 'quotes' | 'unpaid';
 export interface RadarJobCard {
   readonly job: Job;
   readonly clientName: string;
+  readonly clientPhone: string | null;
   readonly totalCents: number;
   readonly unpaidCents: number;
   readonly overdueDays: number;
@@ -56,13 +57,33 @@ export function calculateOverdueDays(
 }
 
 /**
+ * Sums non-void `credit_note` totals linked via `related_document_id` to a specific invoice.
+ */
+export function sumActiveCreditsForInvoice(
+  docs: readonly DocumentRecord[],
+  invoiceId: string
+): number {
+  let totalCreditedCents = 0;
+  for (const doc of docs) {
+    if (
+      doc.doc_type === 'credit_note' &&
+      doc.status !== 'void' &&
+      doc.related_document_id === invoiceId
+    ) {
+      totalCreditedCents += doc.total_cents;
+    }
+  }
+  return totalCreditedCents;
+}
+
+/**
  * Categorizes jobs into Active, Quotes, and Unpaid radar tabs and computes total `$` Unpaid in integer cents.
  */
 export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel {
   const nowMs = input.nowMs ?? Date.now();
-  const clientNameById = new Map<string, string>();
+  const clientById = new Map<string, Client>();
   for (const client of input.clients) {
-    clientNameById.set(client.id, client.name);
+    clientById.set(client.id, client);
   }
 
   const active: RadarJobCard[] = [];
@@ -75,7 +96,9 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       continue;
     }
 
-    const clientName = clientNameById.get(job.client_id) ?? 'Unknown Client';
+    const client = clientById.get(job.client_id);
+    const clientName = client?.name ?? 'Unknown Client';
+    const clientPhone = client?.phone ?? null;
     const items = input.lineItemsByJobId[job.id] ?? [];
     const docs = input.documentsByJobId[job.id] ?? [];
 
@@ -89,11 +112,13 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       (doc) => doc.doc_type === 'invoice' && doc.status !== 'void'
     );
 
-    const unpaidInvoices = nonVoidInvoices.filter(
-      (doc) =>
-        (doc.status === 'sent' || doc.status === 'partial') &&
-        doc.total_cents - doc.amount_paid_cents > 0
-    );
+    const unpaidInvoices = nonVoidInvoices.filter((doc) => {
+      if (doc.status !== 'sent' && doc.status !== 'partial') {
+        return false;
+      }
+      const credited = sumActiveCreditsForInvoice(docs, doc.id);
+      return doc.total_cents - doc.amount_paid_cents - credited > 0;
+    });
 
     const activeQuote = docs.find(
       (doc) => doc.doc_type === 'quote' && doc.status !== 'void'
@@ -106,7 +131,11 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       let docNumber: string | null = null;
 
       for (const inv of unpaidInvoices) {
-        const balance = Math.max(0, inv.total_cents - inv.amount_paid_cents);
+        const credited = sumActiveCreditsForInvoice(docs, inv.id);
+        const balance = Math.max(
+          0,
+          inv.total_cents - inv.amount_paid_cents - credited
+        );
         unpaidCents += balance;
         totalCents += inv.total_cents;
         const days = calculateOverdueDays(inv.issued_at, job.updated_at, nowMs);
@@ -122,6 +151,7 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       unpaid.push({
         job,
         clientName,
+        clientPhone,
         totalCents,
         unpaidCents,
         overdueDays: maxOverdueDays,
@@ -139,6 +169,7 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       unpaid.push({
         job,
         clientName,
+        clientPhone,
         totalCents: computedTotals.total_cents,
         unpaidCents,
         overdueDays,
@@ -156,6 +187,7 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       quotes.push({
         job,
         clientName,
+        clientPhone,
         totalCents: activeQuote ? activeQuote.total_cents : computedTotals.total_cents,
         unpaidCents: 0,
         overdueDays: 0,
@@ -168,6 +200,7 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       active.push({
         job,
         clientName,
+        clientPhone,
         totalCents: computedTotals.total_cents,
         unpaidCents: 0,
         overdueDays: 0,

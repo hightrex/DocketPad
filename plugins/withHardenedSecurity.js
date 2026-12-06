@@ -63,6 +63,7 @@ function applyAndroidSecurityManifest(androidManifest, options) {
 
   if (mainApp && mainApp.$) {
     mainApp.$['android:allowBackup'] = 'false';
+    mainApp.$['android:fullBackupContent'] = 'false';
     mainApp.$['android:usesCleartextTraffic'] = 'false';
 
     const existingReplace = String(mainApp.$['tools:replace'] || '')
@@ -74,6 +75,7 @@ function applyAndroidSecurityManifest(androidManifest, options) {
       new Set([
         ...existingReplace,
         'android:allowBackup',
+        'android:fullBackupContent',
         'android:usesCleartextTraffic',
       ])
     );

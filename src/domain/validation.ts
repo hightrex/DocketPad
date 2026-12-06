@@ -3,7 +3,7 @@
  * Pure TypeScript (zero Expo/RN imports) so all validators run cleanly in Node/Jest.
  */
 
-import type { BusinessProfile, TradePack } from '../db/types';
+import type { BusinessProfile, Client, LineItemType, TradePack } from '../db/types';
 import { applyMarkupCents } from './tax';
 
 export const MAX_LENGTHS = {
@@ -22,6 +22,12 @@ export const MAX_LENGTHS = {
   PART_DESCRIPTION: 140,
   RECEIPT_COST_INPUT: 10,
   PHOTO_CAPTION: 160,
+  LINE_ITEM_DESCRIPTION: 140,
+  LINE_ITEM_QTY_INPUT: 10,
+  LINE_ITEM_PRICE_INPUT: 10,
+  PAYMENT_AMOUNT_INPUT: 10,
+  VOID_REASON: 200,
+  QUICK_KIT_NAME: 80,
 } as const;
 
 export const ALLOWED_MARKUP_PCTS = [20, 25, 30] as const;
@@ -92,10 +98,13 @@ function normalizeDigits(raw: string): string {
 }
 
 /**
- * Strips ASCII control characters (newlines, tabs, null bytes) from single-line text fields.
+ * Strips ASCII control characters and Unicode bidi-override/isolate spoofing markers from single-line text fields.
  */
 function stripControlChars(raw: string): string {
-  return raw.replace(/[\u0000-\u001F\u007F]+/g, ' ').trim();
+  return raw
+    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '')
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .trim();
 }
 
 /**
@@ -324,7 +333,10 @@ export function validateClientInput(
  * Validates job notes length (supports offline keyboard voice dictation; preserves newlines).
  */
 export function validateJobNotes(notes: string): ValidationResult<string> {
-  const sanitized = notes.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+  const sanitized = notes.replace(
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g,
+    ''
+  );
   if (sanitized.length > MAX_LENGTHS.JOB_NOTES) {
     return {
       ok: false,
@@ -418,4 +430,191 @@ export function validateReceiptMarkupInput(
       description,
     },
   };
+}
+
+export interface LineItemFormInput {
+  readonly type: LineItemType;
+  readonly description: string;
+  readonly qtyInput: string;
+  readonly unitPriceInput: string;
+  readonly is_tax_inclusive: boolean;
+  readonly gst_applicable: boolean;
+}
+
+export interface ValidatedLineItemFields {
+  readonly type: LineItemType;
+  readonly description: string;
+  readonly qty: number;
+  readonly unit_price_cents: number;
+  readonly is_tax_inclusive: boolean;
+  readonly gst_applicable: boolean;
+}
+
+const VALID_LINE_ITEM_TYPES: readonly LineItemType[] = [
+  'labour',
+  'part',
+  'callout',
+  'allowance',
+];
+
+const QTY_INPUT_REGEX = /^\d{1,5}(?:\.\d{1,4})?$/;
+
+/**
+ * Validates line item editor input (Labour, Part, Callout, Allowance) into clean strings,
+ * finite positive qty, and integer cents.
+ */
+export function validateLineItemInput(
+  input: LineItemFormInput
+): ValidationResult<ValidatedLineItemFields> {
+  const errors: Record<string, string> = {};
+
+  if (!VALID_LINE_ITEM_TYPES.includes(input.type)) {
+    errors.type = 'Select Labour, Part, Callout, or Allowance.';
+  }
+
+  const description = stripControlChars(input.description);
+  if (description.length === 0) {
+    errors.description = 'Line item description is required.';
+  } else if (description.length > MAX_LENGTHS.LINE_ITEM_DESCRIPTION) {
+    errors.description = `Description must be ${MAX_LENGTHS.LINE_ITEM_DESCRIPTION} characters or fewer.`;
+  }
+
+  const qtyTrimmed = input.qtyInput.trim();
+  let qty = 0;
+  if (
+    qtyTrimmed.length === 0 ||
+    qtyTrimmed.length > MAX_LENGTHS.LINE_ITEM_QTY_INPUT ||
+    !QTY_INPUT_REGEX.test(qtyTrimmed)
+  ) {
+    errors.qty = 'Enter a valid quantity greater than 0 (e.g. 1 or 1.5).';
+  } else {
+    qty = Number(qtyTrimmed);
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 99_999) {
+      errors.qty = 'Quantity must be greater than 0 and at most 99,999.';
+    }
+  }
+
+  const priceTrimmed = input.unitPriceInput.trim();
+  if (priceTrimmed.length > MAX_LENGTHS.LINE_ITEM_PRICE_INPUT) {
+    errors.unitPrice = `Unit price must be ${MAX_LENGTHS.LINE_ITEM_PRICE_INPUT} characters or fewer.`;
+  }
+  const unitPriceCents = parseDollarsToCents(input.unitPriceInput);
+  if (unitPriceCents === null) {
+    errors.unitPrice = 'Enter a valid dollar amount (use a dot for cents, e.g. 95.00).';
+  }
+
+  if (Object.keys(errors).length > 0 || unitPriceCents === null) {
+    return { ok: false, errors };
+  }
+
+  return {
+    ok: true,
+    value: {
+      type: input.type,
+      description,
+      qty,
+      unit_price_cents: unitPriceCents,
+      is_tax_inclusive: input.is_tax_inclusive,
+      gst_applicable: input.gst_applicable,
+    },
+  };
+}
+
+/**
+ * Validates a deposit or partial/final payment dollar string in exact integer cents.
+ */
+export function validatePaymentAmountInput(
+  amountInput: string,
+  remainingBalanceCents: number
+): ValidationResult<number> {
+  if (remainingBalanceCents <= 0) {
+    return {
+      ok: false,
+      errors: { amount: 'This invoice has no remaining balance due.' },
+    };
+  }
+  if (amountInput.trim().length > MAX_LENGTHS.PAYMENT_AMOUNT_INPUT) {
+    return {
+      ok: false,
+      errors: {
+        amount: `Payment must be ${MAX_LENGTHS.PAYMENT_AMOUNT_INPUT} characters or fewer.`,
+      },
+    };
+  }
+  const cents = parseDollarsToCents(amountInput);
+  if (cents === null || cents <= 0) {
+    return {
+      ok: false,
+      errors: {
+        amount: 'Enter a valid payment greater than $0.00 (e.g. 250.00).',
+      },
+    };
+  }
+  if (cents > remainingBalanceCents) {
+    return {
+      ok: false,
+      errors: {
+        amount: `Payment cannot exceed remaining balance (${formatCentsToDollars(remainingBalanceCents)}).`,
+      },
+    };
+  }
+  return { ok: true, value: cents };
+}
+
+/**
+ * Validates an audit-trail void or credit-note reason.
+ */
+export function validateVoidReason(reason: string): ValidationResult<string> {
+  const cleaned = stripControlChars(reason);
+  if (cleaned.length === 0) {
+    return {
+      ok: false,
+      errors: { reason: 'Enter a brief reason for the audit trail.' },
+    };
+  }
+  if (cleaned.length > MAX_LENGTHS.VOID_REASON) {
+    return {
+      ok: false,
+      errors: {
+        reason: `Reason must be ${MAX_LENGTHS.VOID_REASON} characters or fewer.`,
+      },
+    };
+  }
+  return { ok: true, value: cleaned };
+}
+
+/**
+ * ATO >= $1,000 GST Tax Invoice rule: buyer name and ABN (or identity) are required when `requiresBuyerIdentity` is true.
+ */
+export function isBuyerIdentityMissing(
+  client: Client | null | undefined,
+  requiresBuyerIdentity: boolean
+): boolean {
+  if (!requiresBuyerIdentity) {
+    return false;
+  }
+  if (!client) {
+    return true;
+  }
+  if (client.name.trim().length === 0) {
+    return true;
+  }
+  if (!client.abn || client.abn.trim().length === 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Formats an 11-digit Australian ABN into standard `XX XXX XXX XXX` spacing for display/PDFs.
+ */
+export function formatAbnDisplay(abn: string | null | undefined): string {
+  if (!abn) {
+    return '';
+  }
+  const digits = normalizeDigits(abn.trim());
+  if (/^\d{11}$/.test(digits)) {
+    return `${digits.slice(0, 2)} ${digits.slice(2, 5)} ${digits.slice(5, 8)} ${digits.slice(8, 11)}`;
+  }
+  return stripControlChars(abn);
 }

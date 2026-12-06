@@ -1,5 +1,5 @@
 import { useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   KeyboardAvoidingView,
   Platform,
@@ -57,6 +57,7 @@ export default function OnboardingScreen(): React.JSX.Element {
 
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!profile) {
@@ -86,6 +87,10 @@ export default function OnboardingScreen(): React.JSX.Element {
   };
 
   const handleSkipOrClose = async () => {
+    if (submittingRef.current) {
+      return;
+    }
+    submittingRef.current = true;
     setSubmitting(true);
     setErrors({});
     try {
@@ -100,11 +105,16 @@ export default function OnboardingScreen(): React.JSX.Element {
         form: err instanceof Error ? err.message : 'Unable to skip setup.',
       });
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleSave = async () => {
+    if (submittingRef.current) {
+      return;
+    }
+    submittingRef.current = true;
     setSubmitting(true);
     setErrors({});
     try {
@@ -137,6 +147,7 @@ export default function OnboardingScreen(): React.JSX.Element {
         });
       }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

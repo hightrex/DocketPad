@@ -83,14 +83,45 @@ function isTemporaryMediaUri(
     uri.includes('/cache/')
   );
 }
+const SAFE_SANDBOX_ID_REGEX = /^[A-Za-z0-9_-]{1,80}$/;
+
 export function assertPathInsideSandbox(
   targetUri: string,
   documentDirectory: string | null
 ): void {
   const safeRoot = normalizeDirPrefix(documentDirectory);
-  if (targetUri.includes('..') || !targetUri.startsWith(safeRoot)) {
+  if (
+    /[\u0000-\u001F\u007F]/.test(targetUri) ||
+    targetUri.includes('\\') ||
+    targetUri.includes('..') ||
+    targetUri.includes('%') ||
+    targetUri.includes('?') ||
+    targetUri.includes('#') ||
+    !targetUri.startsWith(safeRoot)
+  ) {
     throw new SandboxViolationError(
-      `Refusing media write outside app-private sandbox: ${targetUri}`
+      `Refusing media access outside app-private sandbox: ${targetUri}`
+    );
+  }
+}
+
+/**
+ * Verifies a media path sits strictly inside `<documentDirectory>/docketpad_media/`
+ * (and never touches `<documentDirectory>/SQLite/` or outside directories) before deletion.
+ */
+export function assertSafeMediaFileDeletionPath(
+  targetUri: string,
+  documentDirectory: string | null
+): void {
+  assertPathInsideSandbox(targetUri, documentDirectory);
+  const safeRoot = normalizeDirPrefix(documentDirectory);
+  const mediaRoot = `${safeRoot}docketpad_media/`;
+  if (
+    !targetUri.startsWith(mediaRoot) ||
+    targetUri.toLowerCase().includes('/sqlite/')
+  ) {
+    throw new SandboxViolationError(
+      `Refusing file deletion outside docketpad_media sandbox: ${targetUri}`
     );
   }
 }
@@ -118,58 +149,71 @@ export async function processAndSaveToSandbox(
       : undefined;
 
   const tempUrisToDelete = new Set<string>();
-  let manipulated = await runtime.manipulateToJpegBase64(
-    source.uri,
-    initialResizeWidth,
-    SANDBOX_JPEG_QUALITY
-  );
-  if (manipulated.uri !== source.uri) {
-    tempUrisToDelete.add(manipulated.uri);
-  }
+  let committedFilePath: string | null = null;
 
-  // If caller did not know source dimensions and native image exceeded 1600px wide, resize in a second pass.
-  if (manipulated.width > MAX_SANDBOX_IMAGE_WIDTH) {
-    const secondPass = await runtime.manipulateToJpegBase64(
-      manipulated.uri,
-      MAX_SANDBOX_IMAGE_WIDTH,
+  try {
+    let manipulated = await runtime.manipulateToJpegBase64(
+      source.uri,
+      initialResizeWidth,
       SANDBOX_JPEG_QUALITY
     );
-    if (secondPass.uri !== source.uri) {
-      tempUrisToDelete.add(secondPass.uri);
+    if (manipulated.uri !== source.uri) {
+      tempUrisToDelete.add(manipulated.uri);
     }
-    manipulated = secondPass;
-  }
 
-  const rawBytes = base64ToBytes(manipulated.base64);
-  const cleanBytes = stripJpegMetadataBytes(rawBytes);
+    // If caller did not know source dimensions and native image exceeded 1600px wide, resize in a second pass.
+    if (manipulated.width > MAX_SANDBOX_IMAGE_WIDTH) {
+      const secondPass = await runtime.manipulateToJpegBase64(
+        manipulated.uri,
+        MAX_SANDBOX_IMAGE_WIDTH,
+        SANDBOX_JPEG_QUALITY
+      );
+      if (secondPass.uri !== source.uri) {
+        tempUrisToDelete.add(secondPass.uri);
+      }
+      manipulated = secondPass;
+    }
 
-  if (containsExifOrGpsSegment(cleanBytes)) {
-    throw new Error('EXIF/GPS metadata verification failed after binary strip.');
-  }
+    const rawBytes = base64ToBytes(manipulated.base64);
+    const cleanBytes = stripJpegMetadataBytes(rawBytes);
 
-  const cleanBase64 = bytesToBase64(cleanBytes);
-  const filePath = `${targetDir}${runtime.generateId()}.jpg`;
-  assertPathInsideSandbox(filePath, safeRoot);
+    if (containsExifOrGpsSegment(cleanBytes)) {
+      throw new Error('EXIF/GPS metadata verification failed after binary strip.');
+    }
 
-  await runtime.writeBase64File(filePath, cleanBase64);
+    const cleanBase64 = bytesToBase64(cleanBytes);
+    const generatedId = runtime.generateId();
+    if (!SAFE_SANDBOX_ID_REGEX.test(generatedId)) {
+      throw new SandboxViolationError(
+        'Generated media identifier contains unsafe path characters.'
+      );
+    }
 
-  // Clean up temporary manipulator outputs and cache picker artifacts (never delete target or user library).
-  for (const tempUri of tempUrisToDelete) {
-    if (tempUri !== filePath) {
-      await runtime.deleteFileIdempotent(tempUri);
+    const filePath = `${targetDir}${generatedId}.jpg`;
+    assertPathInsideSandbox(filePath, safeRoot);
+
+    await runtime.writeBase64File(filePath, cleanBase64);
+    committedFilePath = filePath;
+
+    if (
+      source.uri !== filePath &&
+      isTemporaryMediaUri(source.uri, runtime.cacheDirectory, safeRoot)
+    ) {
+      await runtime.deleteFileIdempotent(source.uri);
+    }
+
+    return {
+      filePath,
+      width: manipulated.width,
+      height: manipulated.height,
+      byteLength: cleanBytes.length,
+    };
+  } finally {
+    // Always wipe temporary manipulator outputs even if JPEG stripping or disk write threw.
+    for (const tempUri of tempUrisToDelete) {
+      if (tempUri !== committedFilePath) {
+        await runtime.deleteFileIdempotent(tempUri).catch(() => undefined);
+      }
     }
   }
-  if (
-    source.uri !== filePath &&
-    isTemporaryMediaUri(source.uri, runtime.cacheDirectory, safeRoot)
-  ) {
-    await runtime.deleteFileIdempotent(source.uri);
-  }
-
-  return {
-    filePath,
-    width: manipulated.width,
-    height: manipulated.height,
-    byteLength: cleanBytes.length,
-  };
 }

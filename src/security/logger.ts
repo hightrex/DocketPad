@@ -38,6 +38,15 @@ export type ForbiddenPiiFields = {
   passphrase?: never;
   secret?: never;
   token?: never;
+  notes?: never;
+  description?: never;
+  caption?: never;
+  html?: never;
+  sms?: never;
+  void_reason?: never;
+  voidReason?: never;
+  file_path?: never;
+  filePath?: never;
 };
 
 export type SafeLogPrimitive = string | number | boolean | null | undefined;
@@ -45,7 +54,7 @@ export type SafeLogPrimitive = string | number | boolean | null | undefined;
 export type SafeLogContext = Record<string, SafeLogPrimitive> & ForbiddenPiiFields;
 
 const FORBIDDEN_KEY_PATTERN =
-  /^(abn|tfn|tax_?file.*|name|.*_name|.*Name|phone|mobile|tel|email|address|bsb|acc|account.*|payid|pay_id|licence.*|.*key.*|signature.*|pin|password|passphrase|.*secret.*|.*token.*)$/i;
+  /^(abn|tfn|tax_?file.*|name|.*_name|.*Name|phone|mobile|tel|email|address|bsb|acc|account.*|payid|pay_id|licence.*|.*key.*|signature.*|pin|password|passphrase|.*secret.*|.*token.*|notes|description|caption|html|sms|void_?reason|file_?path)$/i;
 
 // Matches 64-char hex keys, emails, BSBs (123-456), AU phones (+61 / 04xx...), 11-digit ABNs, and 6-19 digit contiguous or spaced account/TFN/card runs.
 const PII_VALUE_PATTERNS: readonly RegExp[] = [
