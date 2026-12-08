@@ -23,6 +23,7 @@ export interface ExportCacheFileEntry {
   readonly name: string;
   readonly uri: string;
   readonly modificationTimeMs?: number | null;
+  readonly isDirectory?: boolean;
 }
 
 export interface ExportCacheFileSystem {
@@ -72,15 +73,18 @@ function normalizeCacheDir(cacheDirectory: string | null): string {
   return cacheDirectory.endsWith('/') ? cacheDirectory : `${cacheDirectory}/`;
 }
 
-function hasUnsafePathTokens(uri: string): boolean {
+function hasUnsafeBaseTokens(uri: string): boolean {
   return (
     /[\u0000-\u001F\u007F]/.test(uri) ||
     uri.includes('\\') ||
     uri.includes('..') ||
-    uri.includes('%') ||
     uri.includes('?') ||
     uri.includes('#')
   );
+}
+
+function hasUnsafeRelativeTokens(rel: string): boolean {
+  return hasUnsafeBaseTokens(rel) || rel.includes('%');
 }
 
 /**
@@ -88,7 +92,7 @@ function hasUnsafePathTokens(uri: string): boolean {
  */
 export function getExportCacheDir(cacheDirectory: string | null): string {
   const base = normalizeCacheDir(cacheDirectory);
-  if (hasUnsafePathTokens(base)) {
+  if (hasUnsafeBaseTokens(base)) {
     throw new SandboxViolationError(
       'Invalid cacheDirectory path for temp export cache.'
     );
@@ -104,7 +108,11 @@ export function assertPathInsideExportCache(
   cacheDirectory: string | null
 ): void {
   const exportsDir = getExportCacheDir(cacheDirectory);
-  if (hasUnsafePathTokens(targetUri) || !targetUri.startsWith(exportsDir)) {
+  if (
+    hasUnsafeBaseTokens(targetUri) ||
+    !targetUri.startsWith(exportsDir) ||
+    hasUnsafeRelativeTokens(targetUri.slice(exportsDir.length))
+  ) {
     throw new SandboxViolationError(
       `Refusing temp export path outside /exports/ cache: ${targetUri}`
     );
@@ -136,6 +144,8 @@ function isExportArtifactFile(name: string): boolean {
   const lower = name.toLowerCase();
   return (
     lower.endsWith('.pdf') ||
+    lower.endsWith('.zip') ||
+    lower.endsWith('.csv') ||
     lower.endsWith('.tmp') ||
     lower.endsWith('.html') ||
     lower.startsWith('docketpad_')
@@ -155,7 +165,7 @@ export async function purgeExportCache(
   }
 
   const baseCache = normalizeCacheDir(fs.cacheDirectory);
-  if (hasUnsafePathTokens(baseCache)) {
+  if (hasUnsafeBaseTokens(baseCache)) {
     throw new SandboxViolationError(
       'Invalid cacheDirectory path for temp export cache.'
     );
@@ -185,12 +195,16 @@ export async function purgeExportCache(
 
     const entries = await fs.listDirectoryFiles(dirUri);
     for (const entry of entries) {
-      if (!isExportArtifactFile(entry.name)) {
+      if (entry.isDirectory || !isExportArtifactFile(entry.name)) {
         skippedCount += 1;
         continue;
       }
 
-      if (hasUnsafePathTokens(entry.uri) || !entry.uri.startsWith(dirUri)) {
+      if (
+        hasUnsafeBaseTokens(entry.uri) ||
+        !entry.uri.startsWith(dirUri) ||
+        hasUnsafeRelativeTokens(entry.uri.slice(dirUri.length))
+      ) {
         skippedCount += 1;
         continue;
       }

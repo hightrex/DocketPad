@@ -145,6 +145,7 @@ export const SCHEMA_V2_AUDIT_STATEMENTS: readonly string[] = [
     NEW.issued_at IS NOT OLD.issued_at OR
     NEW.related_document_id IS NOT OLD.related_document_id OR
     NEW.lines_snapshot_json IS NOT OLD.lines_snapshot_json OR
+    NEW.signature_path IS NOT OLD.signature_path OR
     NEW.amount_paid_cents < OLD.amount_paid_cents OR
     NEW.amount_paid_cents > OLD.total_cents OR
     NEW.status = 'draft'
@@ -161,7 +162,39 @@ export const SCHEMA_V2_AUDIT_STATEMENTS: readonly string[] = [
   END;`,
 ];
 
-export const LATEST_SCHEMA_VERSION = 2;
+/**
+ * v3: Snapshot `gst_registered` status onto issued documents so historical non-GST `INVOICE`s
+ * can never be retroactively re-titled as `TAX INVOICE` if the tradie later registers for GST.
+ */
+export const SCHEMA_V3_GST_SNAPSHOT_STATEMENTS: readonly string[] = [
+  `ALTER TABLE documents ADD COLUMN gst_registered INTEGER CHECK (gst_registered IS NULL OR gst_registered IN (0, 1));`,
+
+  `DROP TRIGGER IF EXISTS trg_documents_freeze_issued;`,
+
+  `CREATE TRIGGER IF NOT EXISTS trg_documents_freeze_issued
+  BEFORE UPDATE ON documents
+  WHEN OLD.doc_type IN ('invoice', 'credit_note') AND OLD.status <> 'draft' AND (
+    NEW.job_id IS NOT OLD.job_id OR
+    NEW.doc_type IS NOT OLD.doc_type OR
+    NEW.doc_number IS NOT OLD.doc_number OR
+    NEW.subtotal_cents IS NOT OLD.subtotal_cents OR
+    NEW.gst_cents IS NOT OLD.gst_cents OR
+    NEW.total_cents IS NOT OLD.total_cents OR
+    NEW.issued_at IS NOT OLD.issued_at OR
+    NEW.related_document_id IS NOT OLD.related_document_id OR
+    NEW.lines_snapshot_json IS NOT OLD.lines_snapshot_json OR
+    NEW.signature_path IS NOT OLD.signature_path OR
+    NEW.gst_registered IS NOT OLD.gst_registered OR
+    NEW.amount_paid_cents < OLD.amount_paid_cents OR
+    NEW.amount_paid_cents > OLD.total_cents OR
+    NEW.status = 'draft'
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'ATO audit trail: issued invoice / credit note numbers, totals, payments and line items are frozen.');
+  END;`,
+];
+
+export const LATEST_SCHEMA_VERSION = 3;
 
 export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
   {
@@ -173,5 +206,10 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
     version: 2,
     statements: SCHEMA_V2_AUDIT_STATEMENTS,
     setUserVersionSql: 'PRAGMA user_version = 2;',
+  },
+  {
+    version: 3,
+    statements: SCHEMA_V3_GST_SNAPSHOT_STATEMENTS,
+    setUserVersionSql: 'PRAGMA user_version = 3;',
   },
 ];

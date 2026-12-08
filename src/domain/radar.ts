@@ -8,7 +8,7 @@ import { calculateDocumentTotals } from './tax';
 
 const MS_PER_DAY = 86_400_000;
 
-export type RadarTabKey = 'active' | 'quotes' | 'unpaid';
+export type RadarTabKey = 'active' | 'quotes' | 'unpaid' | 'paid';
 
 export interface RadarJobCard {
   readonly job: Job;
@@ -25,6 +25,7 @@ export interface HomeRadarModel {
   readonly active: readonly RadarJobCard[];
   readonly quotes: readonly RadarJobCard[];
   readonly unpaid: readonly RadarJobCard[];
+  readonly paid: readonly RadarJobCard[];
 }
 
 export interface BuildHomeRadarInput {
@@ -89,10 +90,11 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
   const active: RadarJobCard[] = [];
   const quotes: RadarJobCard[] = [];
   const unpaid: RadarJobCard[] = [];
+  const paid: RadarJobCard[] = [];
   let totalUnpaidCents = 0;
 
   for (const job of input.jobs) {
-    if (job.status === 'void' || job.status === 'paid') {
+    if (job.status === 'void') {
       continue;
     }
 
@@ -178,8 +180,23 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       continue;
     }
 
-    if (job.status === 'invoiced' && nonVoidInvoices.length > 0) {
-      // All non-void invoices on this job are settled or $0 draft; exclude from Unpaid/Active/Quotes.
+    if (
+      job.status === 'paid' ||
+      (job.status === 'invoiced' && nonVoidInvoices.length > 0)
+    ) {
+      const settledTotal =
+        nonVoidInvoices.length > 0
+          ? nonVoidInvoices.reduce((s, d) => s + d.total_cents, 0)
+          : computedTotals.total_cents;
+      paid.push({
+        job,
+        clientName,
+        clientPhone,
+        totalCents: settledTotal,
+        unpaidCents: 0,
+        overdueDays: 0,
+        docNumber: nonVoidInvoices[0]?.doc_number ?? null,
+      });
       continue;
     }
 
@@ -214,5 +231,6 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
     active,
     quotes,
     unpaid,
+    paid,
   };
 }

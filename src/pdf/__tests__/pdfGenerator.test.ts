@@ -4,7 +4,10 @@ import * as os from 'os';
 import * as path from 'path';
 
 import type { BusinessProfile, Client, LineItem, Photo } from '../../db';
-import { SandboxViolationError } from '../../media/photoSandbox';
+import {
+  assertPathInsideSandbox,
+  SandboxViolationError,
+} from '../../media/photoSandbox';
 import {
   assertPathInsideExportCache,
   BACKGROUND_SHARE_GRACE_MS,
@@ -29,7 +32,9 @@ import {
 
 function createRealDiskExportCacheFs(cacheDirUri: string): ExportCacheFileSystem {
   const toFsPath = (uri: string) =>
-    uri.startsWith('file://') ? uri.slice('file://'.length) : uri;
+    uri.startsWith('file://')
+      ? decodeURIComponent(uri.slice('file://'.length))
+      : uri;
 
   return {
     cacheDirectory: cacheDirUri,
@@ -688,6 +693,133 @@ describe('Zero-Trust On-Device ATO PDF Engine & Export Cache Purge', () => {
       expect(() =>
         assertPathInsideExportCache(`${cacheDirUri}outside.pdf`, cacheDirUri)
       ).toThrow(SandboxViolationError);
+    });
+
+    it('skips directory entries such as active BAS staging folders during purgeExportCache', async () => {
+      const res = await purgeExportCache(
+        {
+          cacheDirectory: cacheDirUri,
+          ensureDirectoryExists: async () => undefined,
+          directoryExists: async () => true,
+          listDirectoryFiles: async (dirUri) => [
+            {
+              name: 'docketpad_bas_stage_xyz',
+              uri: `${dirUri}docketpad_bas_stage_xyz/`,
+              isDirectory: true,
+              modificationTimeMs: Date.now() - 120_000,
+            },
+          ],
+          deleteFileIdempotent: async () => {
+            throw new Error('Should not delete directory entries');
+          },
+        },
+        { minAgeMs: 0, respectActiveShareGrace: false }
+      );
+
+      expect(res.sweptCount).toBe(0);
+      expect(res.skippedCount).toBe(2);
+      expect(res.failedCount).toBe(0);
+    });
+
+    it('preserves non-GST INVOICE title when historical doc has gst_registered=false even if profile later registers for GST (#5), isolates quote signatures (#9), and allows %20/%40 OS container paths (#6)', async () => {
+      const toFs = (u: string) =>
+        u.startsWith('file://') ? decodeURIComponent(u.slice('file://'.length)) : u;
+
+      const encodedRoot = path.join(tempRoot, 'User Space %40Scope');
+      const encodedDocDir = `file://${path.join(tempRoot, 'User%20Space%20%40Scope', 'documents')}/`;
+      const encodedCacheDir = `file://${path.join(tempRoot, 'User%20Space%20%40Scope', 'cache')}/`;
+      void encodedRoot;
+      fs.mkdirSync(`${toFs(encodedDocDir)}docketpad_media/signatures`, { recursive: true });
+      fs.mkdirSync(toFs(encodedCacheDir), { recursive: true });
+
+      const sigUri = `${encodedDocDir}docketpad_media/signatures/quote_sig.png`;
+      fs.writeFileSync(
+        toFs(sigUri),
+        Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          'base64'
+        )
+      );
+
+      // #6: Percent-encoded OS container root succeeds while relative `%` traversal still throws
+      expect(() => assertPathInsideSandbox(sigUri, encodedDocDir)).not.toThrow();
+      expect(() =>
+        assertPathInsideSandbox(`${encodedDocDir}docketpad_media/bad%2f.jpg`, encodedDocDir)
+      ).toThrow(SandboxViolationError);
+      expect(getExportCacheDir(encodedCacheDir)).toBe(`${encodedCacheDir}exports/`);
+      const exportPdf = buildExportPdfPath(encodedCacheDir, 'INV-0009', 'tok1');
+      expect(() => assertPathInsideExportCache(exportPdf, encodedCacheDir)).not.toThrow();
+      expect(() =>
+        assertPathInsideExportCache(`${encodedCacheDir}exports/bad%2f.pdf`, encodedCacheDir)
+      ).toThrow(SandboxViolationError);
+
+      const exportFs = createRealDiskExportCacheFs(encodedCacheDir);
+      const pdfRuntime: PdfGeneratorRuntime = {
+        documentDirectory: encodedDocDir,
+        exportCacheFs: exportFs,
+        generateToken: () => 'reg569',
+        async readFileAsBase64(uri: string) {
+          return fs.readFileSync(toFs(uri)).toString('base64');
+        },
+        async printHtmlToPdfFile(html: string) {
+          const tmp = path.join(tempRoot, `out_${Math.random().toString(36).slice(2)}.pdf`);
+          fs.writeFileSync(tmp, html);
+          return { uri: `file://${tmp}` };
+        },
+        async moveFile(fromUri: string, toUri: string) {
+          fs.renameSync(toFs(fromUri), toFs(toUri));
+        },
+        async deleteFileIdempotent(uri: string) {
+          if (fs.existsSync(toFs(uri))) {
+            fs.unlinkSync(toFs(uri));
+          }
+        },
+      };
+
+      // #5 & #9: Historical non-GST invoice with gst_applicable:false lines + quote_approval in tradeMetaJson
+      const result = await generateDocumentPdf(
+        {
+          profile: makeBaseProfile({ gst_registered: true }),
+          client: makeBaseClient(),
+          document: {
+            doc_type: 'invoice',
+            doc_number: 'INV-0009',
+            status: 'sent',
+            subtotal_cents: 50000,
+            gst_cents: 0,
+            total_cents: 50000,
+            amount_paid_cents: 0,
+            signature_path: null,
+            issued_at: '2026-12-06T10:00:00.000Z',
+            paid_at: null,
+            void_reason: null,
+            gst_registered: false,
+          },
+          lines: [
+            makeLineItem({
+              unit_price_cents: 25000,
+              is_tax_inclusive: false,
+              gst_applicable: false,
+            }),
+          ],
+          notes: 'Pre-GST registration work',
+          photos: [],
+          tradeMetaJson: JSON.stringify({
+            quote_approval: {
+              signer_name: 'Quote Signer',
+              signature_path: sigUri,
+              signed_at: '2026-12-05T10:00:00.000Z',
+            },
+          }),
+        },
+        pdfRuntime
+      );
+
+      expect(result.totals.documentTitle).toBe('INVOICE');
+      expect(result.html).toContain('Not Registered for GST');
+      expect(result.html).not.toContain('TAX INVOICE');
+      expect(result.html).not.toContain('CUSTOMER ACCEPTANCE / SIGN-OFF');
+      expect(result.html).not.toContain('Quote Signer');
     });
   });
 });

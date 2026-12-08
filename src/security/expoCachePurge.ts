@@ -37,7 +37,7 @@ export const expoExportCacheFileSystem: ExportCacheFileSystem = {
     for (const name of names) {
       const uri = `${normalizedDir}${name}`;
       const info = await FileSystem.getInfoAsync(uri);
-      if (info.exists && !info.isDirectory) {
+      if (info.exists) {
         const modMs =
           typeof info.modificationTime === 'number' &&
           Number.isFinite(info.modificationTime)
@@ -47,6 +47,7 @@ export const expoExportCacheFileSystem: ExportCacheFileSystem = {
           name,
           uri,
           modificationTimeMs: modMs,
+          isDirectory: Boolean(info.isDirectory),
         });
       }
     }

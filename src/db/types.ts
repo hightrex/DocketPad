@@ -103,6 +103,8 @@ export interface DocumentRecord {
   /** Audit reason recorded when a document is voided (schema v2). */
   void_reason: string | null;
   voided_at: string | null;
+  /** Snapshot of supplier GST registration at issue time (schema v3). */
+  gst_registered?: boolean | null;
 }
 
 export type DocumentPatch = Partial<Omit<DocumentRecord, 'id' | 'job_id'>>;

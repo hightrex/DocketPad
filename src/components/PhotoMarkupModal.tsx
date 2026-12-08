@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
   Modal,
@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type LayoutChangeEvent,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Svg, { Circle, Line, Polygon } from 'react-native-svg';
@@ -41,6 +42,56 @@ export function PhotoMarkupModal({
   const [draftShape, setDraftShape] = useState<MarkupShape | null>(null);
   const [saving, setSaving] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
+  const [imageAspectRatio, setImageAspectRatio] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!imageUri || !visible) {
+      setImageAspectRatio(null);
+      return;
+    }
+    let active = true;
+    Image.getSize(
+      imageUri,
+      (width, height) => {
+        if (active && width > 0 && height > 0) {
+          setImageAspectRatio(width / height);
+        }
+      },
+      () => {
+        if (active) {
+          setImageAspectRatio(null);
+        }
+      }
+    );
+    return () => {
+      active = false;
+    };
+  }, [imageUri, visible]);
+
+  const handleStageLayout = (evt: LayoutChangeEvent) => {
+    const { width, height } = evt.nativeEvent.layout;
+    if (width > 0 && height > 0) {
+      setStageSize({ width, height });
+    }
+  };
+
+  const fittedCanvasStyle = useMemo(() => {
+    if (!stageSize || !imageAspectRatio) {
+      return styles.canvasFull;
+    }
+    const stageRatio = stageSize.width / stageSize.height;
+    if (imageAspectRatio > stageRatio) {
+      return {
+        width: stageSize.width,
+        height: Math.round(stageSize.width / imageAspectRatio),
+      };
+    }
+    return {
+      width: Math.round(stageSize.height * imageAspectRatio),
+      height: stageSize.height,
+    };
+  }, [stageSize, imageAspectRatio]);
 
   const canvasRef = useRef<View | null>(null);
   const toolRef = useRef<MarkupTool>(tool);
@@ -192,57 +243,59 @@ export function PhotoMarkupModal({
           />
         </View>
 
-        <View
-          ref={canvasRef}
-          collapsable={false}
-          style={styles.canvasContainer}
-          {...panResponder.panHandlers}
-        >
-          {imageUri ? (
-            <Image
-              source={{ uri: imageUri }}
-              style={styles.image}
-              resizeMode="contain"
-            />
-          ) : null}
+        <View style={styles.canvasContainer} onLayout={handleStageLayout}>
+          <View
+            ref={canvasRef}
+            collapsable={false}
+            style={[styles.canvasCaptureBox, fittedCanvasStyle]}
+            {...panResponder.panHandlers}
+          >
+            {imageUri ? (
+              <Image
+                source={{ uri: imageUri }}
+                style={styles.image}
+                resizeMode="contain"
+              />
+            ) : null}
 
-          <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
-            {renderedShapes.map((shape) => {
-              if (shape.tool === 'circle') {
-                const circle = computeCircleProps(shape);
+            <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
+              {renderedShapes.map((shape) => {
+                if (shape.tool === 'circle') {
+                  const circle = computeCircleProps(shape);
+                  return (
+                    <Circle
+                      key={shape.id}
+                      cx={circle.cx}
+                      cy={circle.cy}
+                      r={circle.r}
+                      stroke={shape.color}
+                      strokeWidth={shape.strokeWidth}
+                      fill="none"
+                    />
+                  );
+                }
+
+                const arrow = computeArrowProps(shape);
                 return (
-                  <Circle
-                    key={shape.id}
-                    cx={circle.cx}
-                    cy={circle.cy}
-                    r={circle.r}
-                    stroke={shape.color}
-                    strokeWidth={shape.strokeWidth}
-                    fill="none"
-                  />
+                  <React.Fragment key={shape.id}>
+                    <Line
+                      x1={arrow.x1}
+                      y1={arrow.y1}
+                      x2={arrow.x2}
+                      y2={arrow.y2}
+                      stroke={shape.color}
+                      strokeWidth={shape.strokeWidth}
+                      strokeLinecap="round"
+                    />
+                    <Polygon
+                      points={arrow.headPolygonPoints}
+                      fill={shape.color}
+                    />
+                  </React.Fragment>
                 );
-              }
-
-              const arrow = computeArrowProps(shape);
-              return (
-                <React.Fragment key={shape.id}>
-                  <Line
-                    x1={arrow.x1}
-                    y1={arrow.y1}
-                    x2={arrow.x2}
-                    y2={arrow.y2}
-                    stroke={shape.color}
-                    strokeWidth={shape.strokeWidth}
-                    strokeLinecap="round"
-                  />
-                  <Polygon
-                    points={arrow.headPolygonPoints}
-                    fill={shape.color}
-                  />
-                </React.Fragment>
-              );
-            })}
-          </Svg>
+              })}
+            </Svg>
+          </View>
         </View>
 
         {errorText ? <Text style={styles.errorText}>{errorText}</Text> : null}
@@ -313,7 +366,16 @@ const styles = StyleSheet.create({
     borderColor: FIELD_COLORS.border,
     borderRadius: ERGONOMICS.RADIUS,
     overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  canvasCaptureBox: {
     position: 'relative',
+    overflow: 'hidden',
+  },
+  canvasFull: {
+    width: '100%',
+    height: '100%',
   },
   image: {
     width: '100%',

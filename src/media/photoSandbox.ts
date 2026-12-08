@@ -91,14 +91,30 @@ export function assertPathInsideSandbox(
 ): void {
   const safeRoot = normalizeDirPrefix(documentDirectory);
   if (
+    /[\u0000-\u001F\u007F]/.test(safeRoot) ||
+    safeRoot.includes('\\') ||
+    safeRoot.includes('..') ||
+    safeRoot.includes('?') ||
+    safeRoot.includes('#')
+  ) {
+    throw new SandboxViolationError(
+      `Refusing media access outside app-private sandbox: ${targetUri}`
+    );
+  }
+  if (
     /[\u0000-\u001F\u007F]/.test(targetUri) ||
     targetUri.includes('\\') ||
     targetUri.includes('..') ||
-    targetUri.includes('%') ||
     targetUri.includes('?') ||
     targetUri.includes('#') ||
     !targetUri.startsWith(safeRoot)
   ) {
+    throw new SandboxViolationError(
+      `Refusing media access outside app-private sandbox: ${targetUri}`
+    );
+  }
+  const rel = targetUri.slice(safeRoot.length);
+  if (rel.includes('%')) {
     throw new SandboxViolationError(
       `Refusing media access outside app-private sandbox: ${targetUri}`
     );

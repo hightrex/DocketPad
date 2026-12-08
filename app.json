@@ -40,6 +40,8 @@
           "microphonePermission": false
         }
       ],
+      "expo-asset",
+      "react-native-zip-archive",
       "./plugins/withHardenedSecurity"
     ],
     "experiments": {

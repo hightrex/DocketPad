@@ -13,6 +13,7 @@ export {
   generateDocumentPdf,
   isPhotoAllowedOnPdf,
   loadApprovedPdfPhotos,
+  loadSandboxedSignatureDataUri,
   MAX_PDF_IMAGE_BASE64_LENGTH,
   PDF_STRICT_CSP,
   PdfReceiptExclusionError,

@@ -1,8 +1,14 @@
 import * as Crypto from 'expo-crypto';
-import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import {
+  useFocusEffect,
+  useLocalSearchParams,
+  useNavigation,
+  useRouter,
+} from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   Image,
   KeyboardAvoidingView,
   Platform,
@@ -19,16 +25,27 @@ import {
   FieldTextInput,
   FieldToggleRow,
   PhotoMarkupModal,
+  SignatureKioskModal,
+  TradePackWorkspaceCard,
+  type SignatureCompletedPayload,
 } from '../../src/components';
 import type { Client, JobStatus, LineItem, Photo, PhotoType } from '../../src/db';
 import {
   ALLOWED_MARKUP_PCTS,
+  applyMarkupCents,
   calculateDocumentTotals,
+  calculateRiggerShiftBreakdown,
+  createEmptyRiggerMeta,
   formatCentsToDollars,
   MAX_LENGTHS,
   parseDollarsToCents,
-  applyMarkupCents,
+  parseJobTradeMeta,
+  serializeJobTradeMeta,
+  sumActiveCreditsForInvoice,
+  type JobTradeMeta,
+  type RiggerShiftLineCandidate,
 } from '../../src/domain';
+import type { SignatureKioskPurpose } from '../../src/media/signatureSandbox';
 import {
   expoPhotoSandboxRuntime,
   pickOrCaptureImage,
@@ -57,6 +74,7 @@ const STATUS_OPTIONS: readonly { readonly key: JobStatus; readonly label: string
 
 export default function JobWorkspaceScreen(): React.JSX.Element {
   const router = useRouter();
+  const navigation = useNavigation();
   const params = useLocalSearchParams<{ id?: string }>();
   const { isReady, executor, repositories, profile } = useDocketPad();
 
@@ -65,6 +83,7 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
 
   const [jobStatus, setJobStatus] = useState<JobStatus>('active');
   const [notes, setNotes] = useState('');
+  const [tradeMeta, setTradeMeta] = useState<JobTradeMeta>({});
   const [clients, setClients] = useState<Client[]>([]);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
   const [photos, setPhotos] = useState<Photo[]>([]);
@@ -85,8 +104,10 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   const [receiptIsTaxInclusive, setReceiptIsTaxInclusive] = useState(true);
   const [receiptErrors, setReceiptErrors] = useState<Record<string, string>>({});
 
-  // Markup modal state
+  // Markup & Signature Kiosk modal state
   const [markupTargetPhoto, setMarkupTargetPhoto] = useState<Photo | null>(null);
+  const [kioskPurpose, setKioskPurpose] =
+    useState<SignatureKioskPurpose | null>(null);
 
   // Operational state
   const [loading, setLoading] = useState(true);
@@ -95,11 +116,31 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
   const notesSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tradeMetaSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeJobIdRef = useRef<string | null>(initialRouteId);
   const pendingJobCreationRef = useRef<Promise<string> | null>(null);
   const notesDirtyRef = useRef(false);
+  const tradeMetaDirtyRef = useRef(false);
   const latestNotesRef = useRef('');
+  const latestTradeMetaRef = useRef<JobTradeMeta>({});
   const hasLoadedOnceRef = useRef(false);
+
+  // Disable navigation swipe-back gestures & hardware back while in Signature Kiosk Mode
+  useEffect(() => {
+    const kioskActive = kioskPurpose !== null;
+    navigation.setOptions({ gestureEnabled: !kioskActive });
+    if (!kioskActive) {
+      return;
+    }
+    const unsubNav = navigation.addListener('beforeRemove', (e) => {
+      e.preventDefault();
+    });
+    const backSub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => {
+      unsubNav();
+      backSub.remove();
+    };
+  }, [kioskPurpose, navigation]);
 
   const setResolvedJobId = useCallback((id: string) => {
     activeJobIdRef.current = id;
@@ -137,6 +178,11 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
           latestNotesRef.current = loadedNotes;
           setNotes(loadedNotes);
         }
+        if (!tradeMetaDirtyRef.current) {
+          const loadedMeta = parseJobTradeMeta(job.trade_meta_json);
+          latestTradeMetaRef.current = loadedMeta;
+          setTradeMeta(loadedMeta);
+        }
         setSelectedClient(jobClient);
         setPhotos(jobPhotos);
         setLineItems(jobItems);
@@ -166,11 +212,20 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       if (notesSaveTimerRef.current) {
         clearTimeout(notesSaveTimerRef.current);
       }
-      if (notesDirtyRef.current && repositories && activeJobIdRef.current !== null) {
+      if (tradeMetaSaveTimerRef.current) {
+        clearTimeout(tradeMetaSaveTimerRef.current);
+      }
+      if (
+        (notesDirtyRef.current || tradeMetaDirtyRef.current) &&
+        repositories &&
+        activeJobIdRef.current !== null
+      ) {
         notesDirtyRef.current = false;
+        tradeMetaDirtyRef.current = false;
         repositories.jobs
           .update(activeJobIdRef.current, {
             notes: latestNotesRef.current,
+            trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
             updated_at: new Date().toISOString(),
           })
           .catch(() => undefined);
@@ -252,6 +307,15 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
               }
             );
             notesDirtyRef.current = false;
+            if (tradeMetaDirtyRef.current) {
+              tradeMetaDirtyRef.current = false;
+              await repositories.jobs.update(created.job.id, {
+                trade_meta_json: serializeJobTradeMeta(
+                  latestTradeMetaRef.current
+                ),
+                updated_at: new Date().toISOString(),
+              });
+            }
             setResolvedJobId(created.job.id);
             setSelectedClient(created.client);
             return created.job.id;
@@ -275,6 +339,15 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
             }
           );
           notesDirtyRef.current = false;
+          if (tradeMetaDirtyRef.current) {
+            tradeMetaDirtyRef.current = false;
+            await repositories.jobs.update(created.job.id, {
+              trade_meta_json: serializeJobTradeMeta(
+                latestTradeMetaRef.current
+              ),
+              updated_at: new Date().toISOString(),
+            });
+          }
           setResolvedJobId(created.job.id);
           setSelectedClient(created.client);
           setClients((prev) => [created.client, ...prev]);
@@ -358,6 +431,13 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
           generateId: () => Crypto.randomUUID(),
         });
         notesDirtyRef.current = false;
+        if (tradeMetaDirtyRef.current) {
+          tradeMetaDirtyRef.current = false;
+          await repositories.jobs.update(result.job.id, {
+            trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
+            updated_at: nowIso,
+          });
+        }
         setResolvedJobId(result.job.id);
         setSelectedClient(result.client);
         setClients((prev) => [result.client, ...prev]);
@@ -439,12 +519,55 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
     }
   };
 
+  const persistTradeMetaNow = useCallback(
+    async (metaToSave: JobTradeMeta) => {
+      if (!repositories || activeJobIdRef.current === null) {
+        return;
+      }
+      try {
+        tradeMetaDirtyRef.current = false;
+        await repositories.jobs.update(activeJobIdRef.current, {
+          trade_meta_json: serializeJobTradeMeta(metaToSave),
+          updated_at: new Date().toISOString(),
+        });
+      } catch (err) {
+        setBannerError(
+          err instanceof Error ? err.message : 'Failed to save trade pack fields.'
+        );
+      }
+    },
+    [repositories]
+  );
+
+  const handleTradeMetaChange = useCallback(
+    (nextMeta: JobTradeMeta) => {
+      latestTradeMetaRef.current = nextMeta;
+      tradeMetaDirtyRef.current = true;
+      setTradeMeta(nextMeta);
+      if (tradeMetaSaveTimerRef.current) {
+        clearTimeout(tradeMetaSaveTimerRef.current);
+      }
+      if (activeJobIdRef.current !== null) {
+        tradeMetaSaveTimerRef.current = setTimeout(() => {
+          persistTradeMetaNow(nextMeta);
+        }, 400);
+      }
+    },
+    [persistTradeMetaNow]
+  );
+
   const handleBackToRadar = async () => {
     if (notesSaveTimerRef.current) {
       clearTimeout(notesSaveTimerRef.current);
     }
+    if (tradeMetaSaveTimerRef.current) {
+      clearTimeout(tradeMetaSaveTimerRef.current);
+    }
     if (notesDirtyRef.current && activeJobIdRef.current !== null) {
       await persistNotesNow(latestNotesRef.current);
+    }
+    if (tradeMetaDirtyRef.current && activeJobIdRef.current !== null) {
+      await persistTradeMetaNow(latestTradeMetaRef.current);
     }
     if (router.canGoBack()) {
       router.back();
@@ -454,6 +577,41 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   };
 
   const handleStatusChange = async (nextStatus: JobStatus) => {
+    if (
+      nextStatus === 'paid' &&
+      repositories &&
+      activeJobIdRef.current !== null
+    ) {
+      try {
+        const docs = await repositories.documents.listByJobId(
+          activeJobIdRef.current
+        );
+        const hasUnpaidInvoice = docs.some((d) => {
+          if (
+            d.doc_type !== 'invoice' ||
+            d.status === 'void' ||
+            d.status === 'paid'
+          ) {
+            return false;
+          }
+          const credited = sumActiveCreditsForInvoice(docs, d.id);
+          return d.total_cents - d.amount_paid_cents - credited > 0;
+        });
+        if (hasUnpaidInvoice) {
+          setBannerError(
+            'This job has an unpaid invoice. Open Quote / Invoice Builder to record payment.'
+          );
+          return;
+        }
+      } catch (err) {
+        setBannerError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to verify invoice payment status.'
+        );
+        return;
+      }
+    }
     setJobStatus(nextStatus);
     if (!repositories || activeJobIdRef.current === null) {
       return;
@@ -651,6 +809,188 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
     }
   };
 
+  const handleAddAuthorisedLineItem = async (paramsAuth: {
+    readonly description: string;
+    readonly priceCents: number;
+  }) => {
+    if (!executor || !repositories) {
+      return;
+    }
+    if (
+      !selectedClient &&
+      activeJobIdRef.current === null &&
+      newClientName.trim().length === 0
+    ) {
+      setBannerError(
+        'Pick or create a client first before adding billable items.'
+      );
+      return;
+    }
+    const jobId = await ensureActiveJobId();
+    const newItem: LineItem = {
+      id: Crypto.randomUUID(),
+      job_id: jobId,
+      type: 'labour',
+      description: paramsAuth.description.slice(
+        0,
+        MAX_LENGTHS.LINE_ITEM_DESCRIPTION
+      ),
+      qty: 1,
+      unit_price_cents: paramsAuth.priceCents,
+      is_tax_inclusive: receiptIsTaxInclusive,
+      gst_applicable: Boolean(profile?.gst_registered),
+      cost_price_cents: null,
+    };
+    await repositories.lineItems.create(newItem);
+    await repositories.jobs.update(jobId, {
+      trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
+      updated_at: new Date().toISOString(),
+    });
+    setLineItems((prev) => [...prev, newItem]);
+    showSuccessBanner('Authorised work logged & added to billable items.');
+  };
+
+  const handleApplyRiggerShiftLines = async (
+    candidates: readonly RiggerShiftLineCandidate[]
+  ) => {
+    if (!executor || !repositories || candidates.length === 0) {
+      return;
+    }
+    if (
+      !selectedClient &&
+      activeJobIdRef.current === null &&
+      newClientName.trim().length === 0
+    ) {
+      setBannerError(
+        'Pick or create a client first before applying shift rates.'
+      );
+      return;
+    }
+    try {
+      const jobId = await ensureActiveJobId();
+      const created: LineItem[] = [];
+      for (const c of candidates) {
+        const li: LineItem = {
+          id: Crypto.randomUUID(),
+          job_id: jobId,
+          type: c.type,
+          description: c.description,
+          qty: c.qty,
+          unit_price_cents: c.unit_price_cents,
+          is_tax_inclusive: receiptIsTaxInclusive,
+          gst_applicable: Boolean(profile?.gst_registered),
+          cost_price_cents: null,
+        };
+        await repositories.lineItems.create(li);
+        created.push(li);
+      }
+      await repositories.jobs.update(jobId, {
+        trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
+        updated_at: new Date().toISOString(),
+      });
+      setLineItems((prev) => [...prev, ...created]);
+      showSuccessBanner(
+        `Added ${created.length} shift & allowance line item${created.length === 1 ? '' : 's'}.`
+      );
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? err.message : 'Unable to apply shift lines.'
+      );
+    }
+  };
+
+  const handleOpenKiosk = async (purpose: SignatureKioskPurpose) => {
+    if (!repositories) {
+      return;
+    }
+    if (
+      !selectedClient &&
+      activeJobIdRef.current === null &&
+      newClientName.trim().length === 0
+    ) {
+      setBannerError('Pick or create a client first before opening Signature Kiosk.');
+      return;
+    }
+    try {
+      const jobId = await ensureActiveJobId();
+      if (tradeMetaDirtyRef.current) {
+        tradeMetaDirtyRef.current = false;
+        await repositories.jobs.update(jobId, {
+          trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
+          updated_at: new Date().toISOString(),
+        });
+      }
+      setKioskPurpose(purpose);
+    } catch (err) {
+      if (err instanceof FormValidationError) {
+        setClientErrors(err.fieldErrors);
+      } else {
+        setBannerError(
+          err instanceof Error ? err.message : 'Unable to open Signature Kiosk.'
+        );
+      }
+    }
+  };
+
+  const handleCompleteKioskSignature = async (
+    payload: SignatureCompletedPayload
+  ) => {
+    if (!repositories) {
+      throw new Error('Encrypted database is not ready.');
+    }
+    const jobId = await ensureActiveJobId();
+
+    if (kioskPurpose === 'sign_timesheet') {
+      const baseRigger =
+        latestTradeMetaRef.current.rigger ?? createEmptyRiggerMeta();
+      const nextMeta: JobTradeMeta = {
+        ...latestTradeMetaRef.current,
+        rigger: {
+          ...baseRigger,
+          include_timesheet_page: true,
+          supervisor_name:
+            payload.signerName || baseRigger.supervisor_name,
+          supervisor_signature_path: payload.signaturePath,
+          supervisor_signed_at: payload.signedAtIso,
+        },
+      };
+      latestTradeMetaRef.current = nextMeta;
+      tradeMetaDirtyRef.current = false;
+      setTradeMeta(nextMeta);
+      await repositories.jobs.update(jobId, {
+        trade_meta_json: serializeJobTradeMeta(nextMeta),
+        updated_at: payload.signedAtIso,
+      });
+      return;
+    }
+
+    const nextMeta: JobTradeMeta = {
+      ...latestTradeMetaRef.current,
+      quote_approval: {
+        signer_name: payload.signerName,
+        signature_path: payload.signaturePath,
+        signed_at: payload.signedAtIso,
+      },
+    };
+    latestTradeMetaRef.current = nextMeta;
+    tradeMetaDirtyRef.current = false;
+    setTradeMeta(nextMeta);
+    await repositories.jobs.update(jobId, {
+      trade_meta_json: serializeJobTradeMeta(nextMeta),
+      updated_at: payload.signedAtIso,
+    });
+
+    const docs = await repositories.documents.listByJobId(jobId);
+    const activeQuote = docs.find(
+      (d) => d.doc_type === 'quote' && d.status !== 'void'
+    );
+    if (activeQuote) {
+      await repositories.documents.update(activeQuote.id, {
+        signature_path: payload.signaturePath,
+      });
+    }
+  };
+
   const handleOpenBuilder = async () => {
     if (!executor || !repositories) {
       return;
@@ -662,12 +1002,17 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       if (notesSaveTimerRef.current) {
         clearTimeout(notesSaveTimerRef.current);
       }
+      if (tradeMetaSaveTimerRef.current) {
+        clearTimeout(tradeMetaSaveTimerRef.current);
+      }
       const jobId = await ensureActiveJobId();
-      if (notesDirtyRef.current) {
+      if (notesDirtyRef.current || tradeMetaDirtyRef.current) {
         notesDirtyRef.current = false;
+        tradeMetaDirtyRef.current = false;
         await repositories.jobs.update(jobId, {
           status: jobStatus,
           notes: latestNotesRef.current,
+          trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
           updated_at: new Date().toISOString(),
         });
       }
@@ -702,11 +1047,16 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       if (notesSaveTimerRef.current) {
         clearTimeout(notesSaveTimerRef.current);
       }
+      if (tradeMetaSaveTimerRef.current) {
+        clearTimeout(tradeMetaSaveTimerRef.current);
+      }
       const jobId = await ensureActiveJobId();
       notesDirtyRef.current = false;
+      tradeMetaDirtyRef.current = false;
       await repositories.jobs.update(jobId, {
         status: jobStatus,
         notes: latestNotesRef.current,
+        trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
         updated_at: new Date().toISOString(),
       });
       router.replace('/');
@@ -976,6 +1326,19 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
             />
           </View>
 
+          {/* MODULAR TRADE PACK SECTION */}
+          <TradePackWorkspaceCard
+            tradePack={profile?.trade_pack ?? 'general'}
+            tradeMeta={tradeMeta}
+            onChangeTradeMeta={handleTradeMetaChange}
+            onAddAuthorisedLineItem={handleAddAuthorisedLineItem}
+            onApplyRiggerShiftLines={handleApplyRiggerShiftLines}
+            onRequestSupervisorSignatureKiosk={() =>
+              handleOpenKiosk('sign_timesheet')
+            }
+            generateId={() => Crypto.randomUUID()}
+          />
+
           {/* SECTION 3: SANDBOXED JOB PHOTOS & RED MARKUP */}
           <View style={styles.card}>
             <Text style={styles.sectionTitle}>
@@ -1200,6 +1563,13 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
             </View>
 
             <FieldButton
+              label="✍️ APPROVE QUOTE ON-GLASS (KIOSK)"
+              variant="outline"
+              onPress={() => handleOpenKiosk('approve_quote')}
+              style={styles.builderLaunchBtn}
+            />
+
+            <FieldButton
               label="OPEN QUOTE / INVOICE BUILDER →"
               variant="primary"
               loading={busyAction === 'open-builder'}
@@ -1235,6 +1605,37 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         imageUri={markupTargetPhoto?.file_path ?? null}
         onCancel={() => setMarkupTargetPhoto(null)}
         onSaveFlattenedUri={handleSaveMarkup}
+      />
+
+      <SignatureKioskModal
+        visible={kioskPurpose !== null}
+        purpose={kioskPurpose ?? 'approve_quote'}
+        businessName={profile?.name ?? ''}
+        clientName={selectedClient?.name ?? (newClientName || 'Walk-In Customer')}
+        referenceLabel={
+          kioskPurpose === 'sign_timesheet'
+            ? tradeMeta.rigger?.po_number
+              ? `PO ${tradeMeta.rigger.po_number}`
+              : 'SUPERVISOR TIMESHEET'
+            : 'QUOTE APPROVAL'
+        }
+        summaryLabel={
+          kioskPurpose === 'sign_timesheet'
+            ? `Shift Total: ${formatCentsToDollars(
+                calculateRiggerShiftBreakdown(
+                  tradeMeta.rigger?.shift ?? createEmptyRiggerMeta().shift
+                ).shift_total_cents
+              )}`
+            : `Quote Total: ${formatCentsToDollars(totals.total_cents)}`
+        }
+        initialSignerName={
+          kioskPurpose === 'sign_timesheet'
+            ? tradeMeta.rigger?.supervisor_name ?? ''
+            : tradeMeta.quote_approval?.signer_name ?? selectedClient?.name ?? ''
+        }
+        biometricLockEnabled={Boolean(profile?.biometric_lock_enabled)}
+        onCompleteSignature={handleCompleteKioskSignature}
+        onExitKiosk={() => setKioskPurpose(null)}
       />
     </SafeAreaView>
   );

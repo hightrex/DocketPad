@@ -1,3 +1,4 @@
+import * as FileSystem from 'expo-file-system';
 import React, {
   createContext,
   useCallback,
@@ -7,10 +8,11 @@ import React, {
   useState,
 } from 'react';
 
-import type {
-  BusinessProfile,
-  DatabaseExecutor,
-  DocketPadRepositories,
+import {
+  seedDevDataIfEmpty,
+  type BusinessProfile,
+  type DatabaseExecutor,
+  type DocketPadRepositories,
 } from '../db';
 import { getEncryptedDatabase } from '../db/client';
 import type { BusinessProfileFormInput } from '../domain';
@@ -49,6 +51,59 @@ export function DocketPadProvider({
     (async () => {
       try {
         const handle = await getEncryptedDatabase();
+        if (__DEV__) {
+          const seeded = await seedDevDataIfEmpty(
+            handle.executor,
+            handle.repositories
+          );
+          if (seeded && FileSystem.documentDirectory) {
+            const docRoot = FileSystem.documentDirectory.endsWith('/')
+              ? FileSystem.documentDirectory
+              : `${FileSystem.documentDirectory}/`;
+            const receiptsDir = `${docRoot}docketpad_media/receipts/`;
+            const jobsDir = `${docRoot}docketpad_media/jobs/`;
+            await FileSystem.makeDirectoryAsync(receiptsDir, {
+              intermediates: true,
+            });
+            await FileSystem.makeDirectoryAsync(jobsDir, {
+              intermediates: true,
+            });
+            // Valid minimal EXIF-free 1x1 JPEG for dev verification
+            const minimalJpegBase64 =
+              '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+            const seedReceiptUri = `${receiptsDir}seed_bayside_receipt.jpg`;
+            const seedProofUri = `${jobsDir}seed_bayside_proof.jpg`;
+            await FileSystem.writeAsStringAsync(
+              seedReceiptUri,
+              minimalJpegBase64,
+              { encoding: FileSystem.EncodingType.Base64 }
+            );
+            await FileSystem.writeAsStringAsync(
+              seedProofUri,
+              minimalJpegBase64,
+              { encoding: FileSystem.EncodingType.Base64 }
+            );
+            const nowIso = new Date().toISOString();
+            await handle.repositories.photos.create({
+              id: 'photo-seed-receipt-1',
+              job_id: 'job-seed-4',
+              file_path: seedReceiptUri,
+              type: 'receipt',
+              include_on_pdf: false,
+              caption: 'Pierlite LED Wholesale Tax Receipt',
+              created_at: nowIso,
+            });
+            await handle.repositories.photos.create({
+              id: 'photo-seed-proof-1',
+              job_id: 'job-seed-4',
+              file_path: seedProofUri,
+              type: 'job_proof',
+              include_on_pdf: true,
+              caption: 'Basement Carpark IP65 LED Battens Installed',
+              created_at: nowIso,
+            });
+          }
+        }
         const existingProfile = await handle.repositories.businessProfile.get();
         if (!mounted) {
           return;

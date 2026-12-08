@@ -34,6 +34,11 @@ export {
   QuickKitsRepository,
   type DocketPadRepositories,
 } from './repositories';
+export { seedDevDataIfEmpty } from './seedDevData';
+export {
+  createOperationMutex,
+  wrapExecutorWithSerialization,
+} from './serialization';
 export {
   LATEST_SCHEMA_VERSION,
   PRAGMA_CIPHER_VERSION,
@@ -47,6 +52,7 @@ export {
   SCHEMA_MIGRATIONS,
   SCHEMA_STATEMENTS,
   SCHEMA_V2_AUDIT_STATEMENTS,
+  SCHEMA_V3_GST_SNAPSHOT_STATEMENTS,
   SQL_VERIFY_KEY_INTEGRITY,
   type SchemaMigration,
 } from './schema';

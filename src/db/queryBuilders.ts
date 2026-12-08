@@ -495,14 +495,14 @@ const SQL_INSERT_DOCUMENT = `INSERT INTO documents (
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
   signature_path, issued_at, paid_at,
-  related_document_id, lines_snapshot_json, void_reason, voided_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`;
+  related_document_id, lines_snapshot_json, void_reason, voided_at, gst_registered
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`;
 
 const SQL_GET_DOCUMENT_BY_ID = `SELECT
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
   signature_path, issued_at, paid_at,
-  related_document_id, lines_snapshot_json, void_reason, voided_at
+  related_document_id, lines_snapshot_json, void_reason, voided_at, gst_registered
 FROM documents
 WHERE id = ?;`;
 
@@ -510,7 +510,7 @@ const SQL_LIST_DOCUMENTS_BY_JOB = `SELECT
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
   signature_path, issued_at, paid_at,
-  related_document_id, lines_snapshot_json, void_reason, voided_at
+  related_document_id, lines_snapshot_json, void_reason, voided_at, gst_registered
 FROM documents
 WHERE job_id = ?
 ORDER BY rowid DESC;`;
@@ -519,7 +519,7 @@ const SQL_LIST_DOCUMENTS_BY_STATUS = `SELECT
   id, job_id, doc_type, doc_number, status,
   subtotal_cents, gst_cents, total_cents, amount_paid_cents,
   signature_path, issued_at, paid_at,
-  related_document_id, lines_snapshot_json, void_reason, voided_at
+  related_document_id, lines_snapshot_json, void_reason, voided_at, gst_registered
 FROM documents
 WHERE status = ?
 ORDER BY rowid DESC;`;
@@ -538,7 +538,8 @@ const SQL_UPDATE_DOCUMENT = `UPDATE documents SET
   related_document_id = CASE WHEN ? = 1 THEN ? ELSE related_document_id END,
   lines_snapshot_json = CASE WHEN ? = 1 THEN ? ELSE lines_snapshot_json END,
   void_reason = CASE WHEN ? = 1 THEN ? ELSE void_reason END,
-  voided_at = CASE WHEN ? = 1 THEN ? ELSE voided_at END
+  voided_at = CASE WHEN ? = 1 THEN ? ELSE voided_at END,
+  gst_registered = CASE WHEN ? = 1 THEN ? ELSE gst_registered END
 WHERE id = ?;`;
 
 const SQL_DELETE_DOCUMENT = `DELETE FROM documents WHERE id = ?;`;
@@ -582,6 +583,9 @@ export const documentQueries = {
       doc.lines_snapshot_json,
       doc.void_reason,
       doc.voided_at,
+      doc.gst_registered === undefined || doc.gst_registered === null
+        ? null
+        : boolToInt(doc.gst_registered),
     ]);
   },
 
@@ -656,6 +660,10 @@ export const documentQueries = {
       patch.void_reason ?? null,
       patch.voided_at !== undefined ? 1 : 0,
       patch.voided_at ?? null,
+      patch.gst_registered !== undefined ? 1 : 0,
+      patch.gst_registered === undefined || patch.gst_registered === null
+        ? null
+        : boolToInt(patch.gst_registered),
       id,
     ]);
   },

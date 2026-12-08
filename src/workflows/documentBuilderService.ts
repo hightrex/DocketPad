@@ -422,6 +422,7 @@ export async function issueDocumentForJob(
       lines_snapshot_json: JSON.stringify(items),
       void_reason: null,
       voided_at: null,
+      gst_registered: profile.gst_registered,
     };
 
     await txRepos.documents.create(doc);
@@ -533,6 +534,7 @@ export async function convertQuoteToInvoice(
       lines_snapshot_json: JSON.stringify(linesToBill),
       void_reason: null,
       voided_at: null,
+      gst_registered: profile.gst_registered,
     };
 
     await txRepos.documents.create(invoice);
@@ -807,7 +809,20 @@ export async function issueCreditNoteForInvoice(
     let gstCents: number;
     let totalCents: number;
     let snapshotLines: readonly LineItem[];
-    const invoiceHadGst = invoice.gst_cents > 0;
+    const alreadyCreditedGstCents = existingDocs.reduce(
+      (sum, d) =>
+        d.doc_type === 'credit_note' &&
+        d.status !== 'void' &&
+        d.related_document_id === invoice.id
+          ? sum + d.gst_cents
+          : sum,
+      0
+    );
+    const remainingCreditableGstCents = Math.max(
+      0,
+      invoice.gst_cents - alreadyCreditedGstCents
+    );
+    const invoiceHadGst = remainingCreditableGstCents > 0;
 
     if (targetTotal === invoice.total_cents) {
       subtotalCents = invoice.subtotal_cents;
@@ -834,10 +849,12 @@ export async function issueCreditNoteForInvoice(
         amount_paid_cents: 0,
         current_status: 'sent',
       });
-      subtotalCents = totals.subtotal_cents;
-      gstCents = totals.gst_cents;
-      totalCents = totals.total_cents;
-      snapshotLines = [creditLine];
+      gstCents = Math.min(totals.gst_cents, remainingCreditableGstCents);
+      totalCents = targetTotal;
+      subtotalCents = totalCents - gstCents;
+      snapshotLines = [
+        gstCents === 0 ? { ...creditLine, gst_applicable: false } : creditLine,
+      ];
     }
 
     const creditNote: DocumentRecord = {
@@ -857,6 +874,10 @@ export async function issueCreditNoteForInvoice(
       lines_snapshot_json: JSON.stringify(snapshotLines),
       void_reason: reasonValidation.value,
       voided_at: null,
+      gst_registered:
+        typeof invoice.gst_registered === 'boolean'
+          ? invoice.gst_registered
+          : invoice.gst_cents > 0,
     };
 
     await txRepos.documents.create(creditNote);

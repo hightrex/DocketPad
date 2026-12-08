@@ -3,6 +3,7 @@ import * as SQLite from 'expo-sqlite';
 import { getOrCreateDatabaseKey } from '../security/dbKey';
 import { bootstrapEncryptedConnection, checkpointDatabaseWal } from './bootstrap';
 import { createRepositories, DocketPadRepositories } from './repositories';
+import { wrapExecutorWithSerialization } from './serialization';
 import { DatabaseExecutor, SqlBindScalar, SqlRunSummary } from './types';
 
 const DATABASE_FILENAME = 'docketpad.db';
@@ -61,8 +62,10 @@ function createScopedAdapter(
         await task(createScopedAdapter(conn, rootDb, true));
         return;
       }
-      await rootDb.withExclusiveTransactionAsync(async (txn) => {
-        const txExecutor = createScopedAdapter(txn, rootDb, true);
+      // Run on the already-keyed rootDb connection instead of withExclusiveTransactionAsync,
+      // which opens a new unkeyed SQLCipher connection and fails with "file is not a database".
+      await rootDb.withTransactionAsync(async () => {
+        const txExecutor = createScopedAdapter(rootDb, rootDb, true);
         await task(txExecutor);
       });
     },
@@ -73,7 +76,7 @@ function createScopedAdapter(
 }
 
 function createExpoSqliteAdapter(rawDb: SQLite.SQLiteDatabase): DatabaseExecutor {
-  return createScopedAdapter(rawDb, rawDb, false);
+  return wrapExecutorWithSerialization(createScopedAdapter(rawDb, rawDb, false));
 }
 
 export interface EncryptedDatabaseHandle {

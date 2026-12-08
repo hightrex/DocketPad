@@ -25,11 +25,16 @@ import {
   ATO_BUYER_IDENTITY_THRESHOLD_CENTS,
   calculateDocumentTotals,
   calculatePaymentSummary,
-  formatAbnDisplay,
-  formatCentsToDollars,
   resolveDocumentTitle,
   type DocumentTaxSummary,
-} from '../domain';
+} from '../domain/tax';
+import { formatAbnDisplay, formatCentsToDollars } from '../domain/validation';
+import {
+  calculateRiggerShiftBreakdown,
+  parseJobTradeMeta,
+  type JobTradeMeta,
+  type SparkyComplianceReading,
+} from '../domain/tradePacks';
 import {
   assertPathInsideSandbox,
   SandboxViolationError,
@@ -81,6 +86,7 @@ export type PdfDocumentSnapshotFields = Pick<
   readonly subtotal_cents?: number;
   readonly gst_cents?: number;
   readonly total_cents?: number;
+  readonly gst_registered?: boolean | null;
 };
 
 export interface BuildAtoHtmlInput {
@@ -90,8 +96,11 @@ export interface BuildAtoHtmlInput {
   readonly lines: readonly LineItem[];
   readonly notes: string | null;
   readonly approvedPhotos: readonly EmbeddedPdfPhoto[];
+  readonly tradeMeta?: JobTradeMeta | null;
+  readonly tradeMetaJson?: string | null;
   readonly logoDataUri?: string | null;
   readonly signatureDataUri?: string | null;
+  readonly supervisorSignatureDataUri?: string | null;
   readonly relatedDocNumber?: string | null;
   readonly creditedCents?: number;
   readonly generatedAtIso?: string;
@@ -105,9 +114,12 @@ export interface GenerateDocumentPdfInput {
   readonly lines: readonly LineItem[];
   readonly notes: string | null;
   readonly photos: readonly Photo[];
+  readonly tradeMeta?: JobTradeMeta | null;
+  readonly tradeMetaJson?: string | null;
   readonly relatedDocNumber?: string | null;
   readonly creditedCents?: number;
   readonly generatedAtIso?: string;
+  readonly skipPreExportCachePurge?: boolean;
 }
 
 export interface PdfGeneratorRuntime {
@@ -302,6 +314,35 @@ async function loadSandboxedImageDataUri(
 }
 
 /**
+ * Loads an on-glass customer or supervisor PNG signature strictly from `FileSystem.documentDirectory`.
+ * Verifies `assertPathInsideSandbox(signaturePath, documentDirectory)` and encodes strictly as `data:image/png;base64,...`
+ * so it renders cleanly under `img-src data:` CSP.
+ */
+export async function loadSandboxedSignatureDataUri(
+  signaturePath: string | null | undefined,
+  documentDirectory: string | null,
+  readFileAsBase64: (uri: string) => Promise<string>
+): Promise<string | null> {
+  if (!signaturePath || signaturePath.trim().length === 0) {
+    return null;
+  }
+  assertPathInsideSandbox(signaturePath, documentDirectory);
+  const lower = signaturePath.toLowerCase();
+  if (lower.includes('/receipts/')) {
+    throw new PdfReceiptExclusionError(
+      'Refusing to read signature from private receipts directory.'
+    );
+  }
+  if (lower.includes('/sqlite/') || !lower.endsWith('.png')) {
+    throw new SandboxViolationError(
+      'Refusing non-PNG or restricted path for signature inside sandbox.'
+    );
+  }
+  const base64 = await readFileAsBase64(signaturePath);
+  return sanitizeBase64ToDataUri(base64, 'image/png');
+}
+
+/**
  * Filters job photos through the Hard Receipt Exclusion Gate and loads ONLY approved
  * sandboxed `job_proof` photos as inline base64 `data:image/...` URIs.
  * Throws `SandboxViolationError` immediately if an approved photo path escapes the sandbox.
@@ -353,6 +394,23 @@ function formatIsoDateForPdf(iso: string | null | undefined): string {
   const month = String(d.getMonth() + 1).padStart(2, '0');
   const year = String(d.getFullYear());
   return `${day}/${month}/${year}`;
+}
+
+function formatIsoDateTimeForPdf(iso: string | null | undefined): string {
+  if (!iso || iso.trim().length === 0) {
+    return '';
+  }
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return iso;
+  }
+  const d = new Date(parsed);
+  const day = String(d.getDate()).padStart(2, '0');
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const year = String(d.getFullYear());
+  const hours = String(d.getHours()).padStart(2, '0');
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  return `${day}/${month}/${year} ${hours}:${mins}`;
 }
 
 function formatQtyDisplay(qty: number): string {
@@ -416,7 +474,9 @@ function resolveAuthoritativePdfTotals(input: {
     typeof input.document.total_cents === 'number';
 
   let effectiveGstRegistered = input.profile.gst_registered;
-  if (hasFrozenSnapshotTotals) {
+  if (typeof input.document.gst_registered === 'boolean') {
+    effectiveGstRegistered = input.document.gst_registered;
+  } else if (hasFrozenSnapshotTotals) {
     if ((input.document.gst_cents ?? 0) > 0) {
       effectiveGstRegistered = true;
     } else if (
@@ -487,6 +547,11 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
 
   const safeLogoUri = assertSafeDataUri(input.logoDataUri);
   const safeSignatureUri = assertSafeDataUri(input.signatureDataUri);
+  const safeSupervisorSignatureUri = assertSafeDataUri(
+    input.supervisorSignatureDataUri
+  );
+  const tradeMeta: JobTradeMeta =
+    input.tradeMeta ?? parseJobTradeMeta(input.tradeMetaJson);
   const safePhotos = input.approvedPhotos.map((photo, index) => ({
     dataUri: assertSafeDataUri(photo.dataUri) ?? '',
     caption:
@@ -614,12 +679,284 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
         </section>`
       : '';
 
+  const quoteApproval = tradeMeta.quote_approval;
+  const signatureSignedAt = quoteApproval?.signed_at
+    ? formatIsoDateTimeForPdf(quoteApproval.signed_at)
+    : '';
+  const signatureSignerName = quoteApproval?.signer_name?.trim() ?? '';
+
   const signatureHtml = safeSignatureUri
     ? `<section class="signature-box">
         <div class="section-heading">CUSTOMER ACCEPTANCE / SIGN-OFF</div>
         <img class="signature-img" src="${safeSignatureUri}" alt="Customer Signature" />
+        ${
+          signatureSignerName || signatureSignedAt
+            ? `<div class="sig-meta">${[
+                signatureSignerName
+                  ? `Signed by: ${escapeHtml(signatureSignerName)}`
+                  : '',
+                signatureSignedAt
+                  ? `Timestamp: ${escapeHtml(signatureSignedAt)}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' &nbsp;•&nbsp; ')}</div>`
+            : ''
+        }
       </section>`
     : '';
+
+  // =========================================================================
+  // Modular Trade Pack PDF Sections (strictly HTML-escaped)
+  // =========================================================================
+  const activeTradePack = input.profile.trade_pack;
+  const mechanic = activeTradePack === 'mechanic' ? tradeMeta.mechanic : undefined;
+  const sparky = activeTradePack === 'sparky' ? tradeMeta.sparky : undefined;
+  const rigger = activeTradePack === 'rigger' ? tradeMeta.rigger : undefined;
+
+  // 1. Mechanic: Vehicle details, Advisory/Deferred Notes box, Additional Work Authorisation log
+  const hasMechanicVehicle = Boolean(
+    mechanic &&
+      (mechanic.rego ||
+        mechanic.make_model ||
+        mechanic.odometer_in ||
+        mechanic.odometer_out)
+  );
+  const mechanicVehicleHtml =
+    hasMechanicVehicle && mechanic
+      ? `<section class="trade-box">
+          <div class="section-heading">VEHICLE DETAILS (MECHANIC)</div>
+          <div class="trade-grid-4">
+            <div><span class="trade-lbl">Rego:</span> <strong>${escapeHtml(mechanic.rego || '—')}</strong></div>
+            <div><span class="trade-lbl">Make / Model:</span> <strong>${escapeHtml(mechanic.make_model || '—')}</strong></div>
+            <div><span class="trade-lbl">Odometer In:</span> <strong>${escapeHtml(mechanic.odometer_in || '—')}</strong></div>
+            <div><span class="trade-lbl">Odometer Out:</span> <strong>${escapeHtml(mechanic.odometer_out || '—')}</strong></div>
+          </div>
+        </section>`
+      : '';
+
+  const mechanicAdvisoryHtml =
+    mechanic && mechanic.advisory_notes.length > 0
+      ? `<section class="advisory-box">
+          <div class="advisory-heading">ADVISORY / DEFERRED WORK NOTES</div>
+          <div class="notes-body">${escapeHtmlMultiline(mechanic.advisory_notes)}</div>
+        </section>`
+      : '';
+
+  const mechanicAuthLogHtml =
+    mechanic && mechanic.additional_work.length > 0
+      ? `<section class="trade-box">
+          <div class="section-heading">ADDITIONAL WORK AUTHORISATION LOG</div>
+          <table class="items-table compact-table">
+            <thead>
+              <tr>
+                <th>Authorised Work Item</th>
+                <th>Approved Via</th>
+                <th>Timestamp</th>
+                <th class="num-col">Authorised Price</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${mechanic.additional_work
+                .map(
+                  (auth) => `<tr>
+                    <td>${escapeHtml(auth.description)}</td>
+                    <td>${escapeHtml(auth.approved_method)}</td>
+                    <td>${escapeHtml(formatIsoDateTimeForPdf(auth.approved_at) || auth.approved_at)}</td>
+                    <td class="num-col strong">${escapeHtml(formatCentsToDollars(auth.price_cents))}</td>
+                  </tr>`
+                )
+                .join('\n')}
+            </tbody>
+          </table>
+        </section>`
+      : '';
+
+  // 2. Sparky: Switchboard / Circuit ID & Compliance Test Readings (printed when include_on_pdf === true)
+  const sparkyRows: SparkyComplianceReading[] = [];
+  if (sparky && sparky.include_on_pdf) {
+    if (
+      sparky.switchboard_circuit_id ||
+      sparky.insulation_resistance_mohm ||
+      sparky.earth_continuity_ohm ||
+      sparky.rcd_trip_time_ms
+    ) {
+      sparkyRows.push({
+        id: 'primary',
+        switchboard_circuit_id: sparky.switchboard_circuit_id,
+        insulation_resistance_mohm: sparky.insulation_resistance_mohm,
+        earth_continuity_ohm: sparky.earth_continuity_ohm,
+        rcd_trip_time_ms: sparky.rcd_trip_time_ms,
+        recorded_at: '',
+      });
+    }
+    for (const row of sparky.compliance_log) {
+      sparkyRows.push(row);
+    }
+  }
+
+  const sparkyComplianceHtml =
+    sparkyRows.length > 0
+      ? `<section class="trade-box">
+          <div class="section-heading">ELECTRICAL COMPLIANCE TEST READINGS</div>
+          <table class="items-table compact-table">
+            <thead>
+              <tr>
+                <th>Switchboard / Circuit ID</th>
+                <th class="num-col">Insulation Resistance (M&Omega;)</th>
+                <th class="num-col">Earth Continuity (&Omega;)</th>
+                <th class="num-col">RCD Trip Time (ms)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${sparkyRows
+                .map(
+                  (r) => `<tr>
+                    <td class="strong">${escapeHtml(r.switchboard_circuit_id || '—')}</td>
+                    <td class="num-col">${escapeHtml(r.insulation_resistance_mohm ? `${r.insulation_resistance_mohm} MΩ` : '—')}</td>
+                    <td class="num-col">${escapeHtml(r.earth_continuity_ohm ? `${r.earth_continuity_ohm} Ω` : '—')}</td>
+                    <td class="num-col">${escapeHtml(r.rcd_trip_time_ms ? `${r.rcd_trip_time_ms} ms` : '—')}</td>
+                  </tr>`
+                )
+                .join('\n')}
+            </tbody>
+          </table>
+        </section>`
+      : '';
+
+  // 3. Rigger / Plant: Prominent PO Number / Site Ref header banner + Shift breakdown + Optional Page 2 Supervisor Timesheet
+  const riggerHeaderRefHtml =
+    rigger && (rigger.po_number.length > 0 || rigger.site_ref.length > 0)
+      ? `<div class="rigger-po-banner">
+          ${
+            rigger.po_number.length > 0
+              ? `<div class="rigger-po-item"><span class="rigger-po-lbl">PO NUMBER:</span> <span class="rigger-po-val">${escapeHtml(rigger.po_number)}</span></div>`
+              : ''
+          }
+          ${
+            rigger.site_ref.length > 0
+              ? `<div class="rigger-po-item"><span class="rigger-po-lbl">SITE REF:</span> <span class="rigger-po-val">${escapeHtml(rigger.site_ref)}</span></div>`
+              : ''
+          }
+        </div>`
+      : '';
+
+  const riggerShiftBreakdown = rigger
+    ? calculateRiggerShiftBreakdown(rigger.shift)
+    : null;
+
+  const riggerShiftSummaryHtml =
+    rigger && riggerShiftBreakdown && riggerShiftBreakdown.shift_total_cents > 0
+      ? `<section class="trade-box">
+          <div class="section-heading">PLANT &amp; RIGGING SHIFT BREAKDOWN (${escapeHtml(riggerShiftBreakdown.rate_mode.toUpperCase())} RATE)</div>
+          <div class="trade-grid-4">
+            <div><span class="trade-lbl">Ordinary (1x):</span> <strong>${escapeHtml(formatQtyDisplay(riggerShiftBreakdown.ordinary_qty))} ${escapeHtml(riggerShiftBreakdown.unit_label)} &times; ${escapeHtml(formatCentsToDollars(riggerShiftBreakdown.ordinary_unit_cents))}</strong></div>
+            <div><span class="trade-lbl">Overtime (1.5x):</span> <strong>${escapeHtml(formatQtyDisplay(riggerShiftBreakdown.overtime_1_5x_qty))} ${escapeHtml(riggerShiftBreakdown.unit_label)} &times; ${escapeHtml(formatCentsToDollars(riggerShiftBreakdown.overtime_1_5x_unit_cents))}</strong></div>
+            <div><span class="trade-lbl">Double Time (2x):</span> <strong>${escapeHtml(formatQtyDisplay(riggerShiftBreakdown.overtime_2x_qty))} ${escapeHtml(riggerShiftBreakdown.unit_label)} &times; ${escapeHtml(formatCentsToDollars(riggerShiftBreakdown.overtime_2x_unit_cents))}</strong></div>
+            <div><span class="trade-lbl">${escapeHtml(riggerShiftBreakdown.allowance_label || 'Allowances')}:</span> <strong>${escapeHtml(formatCentsToDollars(riggerShiftBreakdown.allowances_cents))}</strong></div>
+          </div>
+        </section>`
+      : '';
+
+  const riggerTimesheetPageHtml =
+    rigger && rigger.include_timesheet_page
+      ? `<div class="timesheet-page">
+          <header class="header-row">
+            <div class="brand-col">
+              <div>
+                <h2 class="biz-name">${escapeHtml(businessName)}</h2>
+                ${businessAbn ? `<div class="biz-meta"><strong>ABN:</strong> ${escapeHtml(businessAbn)}</div>` : ''}
+                ${licenceNo ? `<div class="biz-meta"><strong>HRW / Licence #:</strong> ${escapeHtml(licenceNo)}</div>` : ''}
+              </div>
+            </div>
+            <div class="title-col">
+              <div class="doc-title">SUPERVISOR TIMESHEET</div>
+              <div class="doc-num">Ref #${escapeHtml(docNumber)}</div>
+              ${issueDate ? `<div class="biz-meta">Date: ${escapeHtml(issueDate)}</div>` : ''}
+            </div>
+          </header>
+
+          ${riggerHeaderRefHtml}
+
+          <section class="buyer-box">
+            <div class="section-heading">SITE &amp; CLIENT DETAILS</div>
+            <div class="buyer-name">${escapeHtml(clientName)}</div>
+            ${clientAddress ? `<div class="buyer-meta">${escapeHtml(clientAddress)}</div>` : ''}
+            ${
+              rigger.equipment_unit || rigger.shift_start || rigger.shift_finish
+                ? `<div class="buyer-meta" style="margin-top:6px;">
+                    ${rigger.equipment_unit ? `<strong>Plant / Crew:</strong> ${escapeHtml(rigger.equipment_unit)} &nbsp;•&nbsp; ` : ''}
+                    ${rigger.shift_start || rigger.shift_finish ? `<strong>Shift Window:</strong> ${escapeHtml(rigger.shift_start || '—')} – ${escapeHtml(rigger.shift_finish || '—')}` : ''}
+                  </div>`
+                : ''
+            }
+          </section>
+
+          <section class="trade-box">
+            <div class="section-heading">RECORDED SHIFT &amp; ALLOWANCES</div>
+            <table class="items-table compact-table">
+              <thead>
+                <tr>
+                  <th>Category</th>
+                  <th class="num-col">Units (${escapeHtml(riggerShiftBreakdown?.unit_label ?? 'hr')})</th>
+                  <th class="num-col">Rate</th>
+                  <th class="num-col">Subtotal</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Ordinary Shift (1x)</td>
+                  <td class="num-col">${escapeHtml(formatQtyDisplay(riggerShiftBreakdown?.ordinary_qty ?? 0))}</td>
+                  <td class="num-col">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.ordinary_unit_cents ?? 0))}</td>
+                  <td class="num-col strong">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.ordinary_total_cents ?? 0))}</td>
+                </tr>
+                <tr>
+                  <td>Overtime (1.5x)</td>
+                  <td class="num-col">${escapeHtml(formatQtyDisplay(riggerShiftBreakdown?.overtime_1_5x_qty ?? 0))}</td>
+                  <td class="num-col">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.overtime_1_5x_unit_cents ?? 0))}</td>
+                  <td class="num-col strong">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.overtime_1_5x_total_cents ?? 0))}</td>
+                </tr>
+                <tr>
+                  <td>Double Time (2x)</td>
+                  <td class="num-col">${escapeHtml(formatQtyDisplay(riggerShiftBreakdown?.overtime_2x_qty ?? 0))}</td>
+                  <td class="num-col">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.overtime_2x_unit_cents ?? 0))}</td>
+                  <td class="num-col strong">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.overtime_2x_total_cents ?? 0))}</td>
+                </tr>
+                <tr>
+                  <td>${escapeHtml(riggerShiftBreakdown?.allowance_label || 'Allowances')}</td>
+                  <td class="num-col">1</td>
+                  <td class="num-col">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.allowances_cents ?? 0))}</td>
+                  <td class="num-col strong">${escapeHtml(formatCentsToDollars(riggerShiftBreakdown?.allowances_cents ?? 0))}</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          ${notesHtml}
+
+          <section class="signature-box">
+            <div class="section-heading">SUPERVISOR SIGN-OFF &amp; VERIFICATION</div>
+            <div class="buyer-meta" style="margin-bottom:6px;">
+              <strong>Supervisor:</strong> ${escapeHtml(rigger.supervisor_name || '—')}
+              ${rigger.supervisor_role ? ` (${escapeHtml(rigger.supervisor_role)})` : ''}
+              ${
+                rigger.supervisor_signed_at
+                  ? ` &nbsp;•&nbsp; <strong>Signed:</strong> ${escapeHtml(formatIsoDateTimeForPdf(rigger.supervisor_signed_at))}`
+                  : ''
+              }
+            </div>
+            ${
+              safeSupervisorSignatureUri
+                ? `<img class="signature-img" src="${safeSupervisorSignatureUri}" alt="Supervisor Signature" />`
+                : `<div class="sig-placeholder">Awaiting on-glass supervisor signature</div>`
+            }
+          </section>
+
+          <footer class="footer-note">
+            Page 2 • Supervisor-Signed Timesheet • DocketPad #${escapeHtml(docNumber)}
+          </footer>
+        </div>`
+      : '';
 
   const photoGridHtml =
     safePhotos.length > 0
@@ -940,6 +1277,88 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
       display: block;
       margin-top: 4px;
     }
+    .sig-meta {
+      font-size: 10.5px;
+      color: #374151;
+      margin-top: 6px;
+      font-weight: 600;
+    }
+    .sig-placeholder {
+      height: 56px;
+      border: 1px dashed #9ca3af;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      padding: 0 12px;
+      color: #6b7280;
+      font-size: 11px;
+    }
+    .trade-box {
+      border: 1px solid #d1d5db;
+      background: #f9fafb;
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+      break-inside: avoid;
+    }
+    .trade-grid-4 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px 16px;
+      font-size: 11.5px;
+      color: #111827;
+    }
+    .trade-lbl {
+      color: #4b5563;
+      font-weight: 600;
+    }
+    .advisory-box {
+      border: 2px solid #b45309;
+      background: #fffbeb;
+      border-radius: 6px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+      break-inside: avoid;
+    }
+    .advisory-heading {
+      font-size: 10.5px;
+      font-weight: 900;
+      letter-spacing: 0.8px;
+      color: #92400e;
+      margin-bottom: 4px;
+      text-transform: uppercase;
+    }
+    .compact-table {
+      margin-bottom: 0 !important;
+    }
+    .rigger-po-banner {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      border: 2px solid #111827;
+      background: #fef3c7;
+      border-radius: 6px;
+      padding: 8px 12px;
+      margin-bottom: 12px;
+    }
+    .rigger-po-item {
+      font-size: 13px;
+    }
+    .rigger-po-lbl {
+      font-weight: 800;
+      color: #78350f;
+      letter-spacing: 0.4px;
+    }
+    .rigger-po-val {
+      font-weight: 900;
+      color: #111827;
+      font-size: 14px;
+    }
+    .timesheet-page {
+      page-break-before: always;
+      break-before: page;
+      padding-top: 4px;
+    }
     .photos-section {
       margin-top: 14px;
       break-inside: avoid;
@@ -960,7 +1379,8 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
     .photo-img {
       width: 100%;
       height: 170px;
-      object-fit: cover;
+      object-fit: contain;
+      background: #f3f4f6;
       border-radius: 4px;
       display: block;
     }
@@ -1012,6 +1432,7 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
       </div>
     </header>
 
+    ${riggerHeaderRefHtml}
     ${voidBannerHtml}
     ${creditRefHtml}
 
@@ -1030,7 +1451,12 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
       }
     </section>
 
+    ${mechanicVehicleHtml}
+    ${riggerShiftSummaryHtml}
     ${notesHtml}
+    ${mechanicAdvisoryHtml}
+    ${mechanicAuthLogHtml}
+    ${sparkyComplianceHtml}
 
     <table class="items-table">
       <thead>
@@ -1091,6 +1517,8 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
     <footer class="footer-note">
       Generated offline on device by DocketPad • ${escapeHtml(docNumber)}
     </footer>
+
+    ${riggerTimesheetPageHtml}
   </div>
 </body>
 </html>`;
@@ -1098,8 +1526,8 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
 
 /**
  * Generates an offline A4 PDF inside `<cacheDirectory>/exports/`.
- * - Sweeps stale `/exports/` files right before generation.
- * - Enforces Hard Receipt Exclusion Gate + sandbox validation on all images.
+ * - Sweeps stale `/exports/` files right before generation (unless `skipPreExportCachePurge` is set for BAS batching).
+ * - Enforces Hard Receipt Exclusion Gate + sandbox validation on all images and signatures.
  * - Never deletes the generated PDF after returning (OS share targets read asynchronously).
  */
 export async function generateDocumentPdf(
@@ -1107,24 +1535,42 @@ export async function generateDocumentPdf(
   runtime: PdfGeneratorRuntime
 ): Promise<GeneratedPdfResult> {
   // 1. Pre-export sweep of stale PDFs inside /exports/
-  await purgeExportCache(runtime.exportCacheFs, {
-    minAgeMs: 0,
-    respectActiveShareGrace: false,
-  });
+  if (!input.skipPreExportCachePurge) {
+    await purgeExportCache(runtime.exportCacheFs, {
+      minAgeMs: 0,
+      respectActiveShareGrace: false,
+    });
+  }
 
-  // 2. Load logo & signature strictly from app-private sandbox
+  const resolvedTradeMeta =
+    input.tradeMeta ?? parseJobTradeMeta(input.tradeMetaJson);
+
+  // 2. Load logo & PNG signatures strictly from app-private sandbox
   const logoDataUri = await loadSandboxedImageDataUri(
     input.profile.logo_path,
     runtime.documentDirectory,
     runtime.readFileAsBase64,
     'image/png'
   );
-  const signatureDataUri = await loadSandboxedImageDataUri(
-    input.document.signature_path,
+  const effectiveSignaturePath =
+    input.document.signature_path ??
+    (input.document.doc_type === 'quote'
+      ? resolvedTradeMeta.quote_approval?.signature_path ?? null
+      : null);
+  const signatureDataUri = await loadSandboxedSignatureDataUri(
+    effectiveSignaturePath,
     runtime.documentDirectory,
-    runtime.readFileAsBase64,
-    'image/png'
+    runtime.readFileAsBase64
   );
+  const supervisorSignatureDataUri =
+    input.profile.trade_pack === 'rigger' &&
+    resolvedTradeMeta.rigger?.include_timesheet_page
+      ? await loadSandboxedSignatureDataUri(
+          resolvedTradeMeta.rigger.supervisor_signature_path,
+          runtime.documentDirectory,
+          runtime.readFileAsBase64
+        )
+      : null;
 
   // 3. Hard Receipt Exclusion Gate on all photos
   const { approved, rejectedCount } = await loadApprovedPdfPhotos(
@@ -1142,8 +1588,10 @@ export async function generateDocumentPdf(
     lines: input.lines,
     notes: input.notes,
     approvedPhotos: approved,
+    tradeMeta: resolvedTradeMeta,
     logoDataUri,
     signatureDataUri,
+    supervisorSignatureDataUri,
     relatedDocNumber: input.relatedDocNumber,
     creditedCents,
     generatedAtIso: input.generatedAtIso,

@@ -1,9 +1,14 @@
 import * as Crypto from 'expo-crypto';
 import * as Linking from 'expo-linking';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import {
+  useLocalSearchParams,
+  useNavigation,
+  useRouter,
+} from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -19,6 +24,8 @@ import {
   FieldButton,
   FieldTextInput,
   FieldToggleRow,
+  SignatureKioskModal,
+  type SignatureCompletedPayload,
 } from '../../src/components';
 import type {
   Client,
@@ -34,16 +41,22 @@ import {
   buildShareDocumentMessage,
   buildSmsUrl,
   calculateDocumentTotals,
+  calculateRiggerShiftBreakdown,
+  createEmptyRiggerMeta,
   formatCentsToDollars,
   getDefaultQuickKitsForTradePack,
   isBuyerIdentityMissing,
   isValidAustralianAbn,
   MAX_LENGTHS,
   parseDollarsToCents,
+  parseJobTradeMeta,
   parseQuickKitItems,
+  serializeJobTradeMeta,
   sumActiveCreditsForInvoice,
   validatePaymentAmountInput,
+  type JobTradeMeta,
 } from '../../src/domain';
+import type { SignatureKioskPurpose } from '../../src/media/signatureSandbox';
 import {
   expoPdfGeneratorRuntime,
   shareGeneratedPdf,
@@ -86,6 +99,7 @@ function centsToInputString(cents: number): string {
 
 export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   const router = useRouter();
+  const navigation = useNavigation();
   const params = useLocalSearchParams<{ jobId?: string }>();
   const jobId = typeof params.jobId === 'string' ? params.jobId : '';
 
@@ -99,6 +113,8 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [savedKits, setSavedKits] = useState<QuickKit[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [kioskPurpose, setKioskPurpose] =
+    useState<SignatureKioskPurpose | null>(null);
 
   // Live Ex-GST <-> Inc-GST toggle state
   const [isTaxInclusive, setIsTaxInclusive] = useState(true);
@@ -206,6 +222,28 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
     }
   }, [isReady, repositories, loadBuilderData]);
 
+  // Disable back gestures & hardware back while customer holds device in Signature Kiosk Mode
+  useEffect(() => {
+    const kioskActive = kioskPurpose !== null;
+    navigation.setOptions({ gestureEnabled: !kioskActive });
+    if (!kioskActive) {
+      return;
+    }
+    const unsubNav = navigation.addListener('beforeRemove', (e) => {
+      e.preventDefault();
+    });
+    const backSub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => {
+      unsubNav();
+      backSub.remove();
+    };
+  }, [kioskPurpose, navigation]);
+
+  const parsedTradeMeta = useMemo<JobTradeMeta>(
+    () => parseJobTradeMeta(job?.trade_meta_json),
+    [job?.trade_meta_json]
+  );
+
   const selectedDoc = useMemo(
     () => documents.find((d) => d.id === selectedDocId) ?? null,
     [documents, selectedDocId]
@@ -214,6 +252,13 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   const activeQuote = useMemo(
     () =>
       documents.find((d) => d.doc_type === 'quote' && d.status !== 'void') ??
+      null,
+    [documents]
+  );
+
+  const activeInvoice = useMemo(
+    () =>
+      documents.find((d) => d.doc_type === 'invoice' && d.status !== 'void') ??
       null,
     [documents]
   );
@@ -265,9 +310,11 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
       return false;
     }
     const hadGst =
-      selectedDoc.gst_cents > 0
-        ? true
-        : gstRegistered && selectedDoc.status === 'draft';
+      typeof selectedDoc.gst_registered === 'boolean'
+        ? selectedDoc.gst_registered
+        : selectedDoc.gst_cents > 0
+          ? true
+          : gstRegistered && selectedDoc.status === 'draft';
     return hadGst && selectedDoc.total_cents >= ATO_BUYER_IDENTITY_THRESHOLD_CENTS;
   }, [selectedDoc, gstRegistered]);
 
@@ -550,6 +597,10 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
       const result = await issueDocumentForJob(executor, repositories, {
         jobId: job.id,
         docType,
+        signaturePath:
+          docType === 'quote'
+            ? parsedTradeMeta.quote_approval?.signature_path ?? null
+            : null,
         nowIso: new Date().toISOString(),
         generateId: () => Crypto.randomUUID(),
       });
@@ -576,6 +627,10 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
     try {
       const result = await convertQuoteToInvoice(executor, repositories, {
         quoteId: activeQuote.id,
+        signaturePath:
+          activeQuote.signature_path ??
+          parsedTradeMeta.quote_approval?.signature_path ??
+          null,
         nowIso: new Date().toISOString(),
         generateId: () => Crypto.randomUUID(),
       });
@@ -758,6 +813,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
           lines: [...linesForPdf],
           notes: job.notes,
           photos,
+          tradeMetaJson: job.trade_meta_json,
           relatedDocNumber: relatedDoc?.doc_number ?? null,
           creditedCents: selectedDocCreditedCents,
           generatedAtIso: new Date().toISOString(),
@@ -780,6 +836,62 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
       actionLockRef.current = false;
       setBusyAction(null);
     }
+  };
+
+  const handleCompleteKioskSignature = async (
+    payload: SignatureCompletedPayload
+  ) => {
+    if (!repositories || !job) {
+      throw new Error('Encrypted database is not ready.');
+    }
+
+    if (kioskPurpose === 'sign_timesheet') {
+      const baseRigger = parsedTradeMeta.rigger ?? createEmptyRiggerMeta();
+      const nextMeta: JobTradeMeta = {
+        ...parsedTradeMeta,
+        rigger: {
+          ...baseRigger,
+          include_timesheet_page: true,
+          supervisor_name: payload.signerName || baseRigger.supervisor_name,
+          supervisor_signature_path: payload.signaturePath,
+          supervisor_signed_at: payload.signedAtIso,
+        },
+      };
+      const serialized = serializeJobTradeMeta(nextMeta);
+      await repositories.jobs.update(job.id, {
+        trade_meta_json: serialized,
+        updated_at: payload.signedAtIso,
+      });
+      await loadBuilderData(selectedDoc?.id ?? null);
+      return;
+    }
+
+    const nextMeta: JobTradeMeta = {
+      ...parsedTradeMeta,
+      quote_approval: {
+        signer_name: payload.signerName,
+        signature_path: payload.signaturePath,
+        signed_at: payload.signedAtIso,
+      },
+    };
+    const serialized = serializeJobTradeMeta(nextMeta);
+    await repositories.jobs.update(job.id, {
+      trade_meta_json: serialized,
+      updated_at: payload.signedAtIso,
+    });
+
+    const targetDoc =
+      selectedDoc &&
+      selectedDoc.doc_type === 'quote' &&
+      selectedDoc.status !== 'void'
+        ? selectedDoc
+        : activeQuote;
+    if (targetDoc) {
+      await repositories.documents.update(targetDoc.id, {
+        signature_path: payload.signaturePath,
+      });
+    }
+    await loadBuilderData(targetDoc?.id ?? selectedDoc?.id ?? null);
   };
 
   const handleOpenSmsHandoff = async () => {
@@ -1169,22 +1281,42 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
                 label="ISSUE QUOTE"
                 variant="secondary"
                 loading={busyAction === 'issue-quote'}
-                disabled={lineItems.length === 0}
+                disabled={
+                  lineItems.length === 0 ||
+                  activeQuote !== null ||
+                  activeInvoice !== null
+                }
                 onPress={() => handleIssueDocument('quote')}
                 style={styles.flex}
               />
               <FieldButton
                 label={
-                  activeUnpaidInvoice
-                    ? `ACTIVE: ${activeUnpaidInvoice.doc_number}`
+                  activeInvoice
+                    ? `ACTIVE: ${activeInvoice.doc_number}`
                     : 'ISSUE INVOICE'
                 }
                 variant={canConvertQuote ? 'outline' : 'primary'}
                 loading={busyAction === 'issue-invoice'}
-                disabled={lineItems.length === 0 || activeUnpaidInvoice !== null}
+                disabled={lineItems.length === 0 || activeInvoice !== null}
                 onPress={() => handleIssueDocument('invoice')}
                 style={styles.flex}
               />
+            </View>
+
+            <View style={styles.kioskButtonStack}>
+              <FieldButton
+                label="✍️ APPROVE QUOTE ON-GLASS (LOCKED KIOSK)"
+                variant="outline"
+                disabled={lineItems.length === 0 && !selectedDoc}
+                onPress={() => setKioskPurpose('approve_quote')}
+              />
+              {profile?.trade_pack === 'rigger' ? (
+                <FieldButton
+                  label="✍️ SIGN SUPERVISOR TIMESHEET (LOCKED KIOSK)"
+                  variant="outline"
+                  onPress={() => setKioskPurpose('sign_timesheet')}
+                />
+              ) : null}
             </View>
           </View>
 
@@ -1574,6 +1706,39 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
           </ScrollView>
         </SafeAreaView>
       </Modal>
+
+      <SignatureKioskModal
+        visible={kioskPurpose !== null}
+        purpose={kioskPurpose ?? 'approve_quote'}
+        businessName={profile?.name ?? ''}
+        clientName={client?.name ?? 'Walk-In Customer'}
+        referenceLabel={
+          kioskPurpose === 'sign_timesheet'
+            ? parsedTradeMeta.rigger?.po_number
+              ? `PO ${parsedTradeMeta.rigger.po_number}`
+              : selectedDoc?.doc_number ?? 'TIMESHEET'
+            : selectedDoc?.doc_number ?? activeQuote?.doc_number ?? 'QUOTE'
+        }
+        summaryLabel={
+          kioskPurpose === 'sign_timesheet'
+            ? `Shift Total: ${formatCentsToDollars(
+                calculateRiggerShiftBreakdown(
+                  parsedTradeMeta.rigger?.shift ?? createEmptyRiggerMeta().shift
+                ).shift_total_cents
+              )}`
+            : `Total: ${formatCentsToDollars(
+                selectedDoc?.total_cents ?? liveTotals.total_cents
+              )}`
+        }
+        initialSignerName={
+          kioskPurpose === 'sign_timesheet'
+            ? parsedTradeMeta.rigger?.supervisor_name ?? ''
+            : parsedTradeMeta.quote_approval?.signer_name ?? client?.name ?? ''
+        }
+        biometricLockEnabled={Boolean(profile?.biometric_lock_enabled)}
+        onCompleteSignature={handleCompleteKioskSignature}
+        onExitKiosk={() => setKioskPurpose(null)}
+      />
     </SafeAreaView>
   );
 }
@@ -1916,6 +2081,10 @@ const styles = StyleSheet.create({
   },
   convertBtn: {
     marginBottom: 10,
+  },
+  kioskButtonStack: {
+    marginTop: 10,
+    gap: 8,
   },
   docSummaryBox: {
     backgroundColor: FIELD_COLORS.bg,

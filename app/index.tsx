@@ -31,6 +31,7 @@ const EMPTY_RADAR: HomeRadarModel = {
   active: [],
   quotes: [],
   unpaid: [],
+  paid: [],
 };
 
 export default function HomeRadarScreen(): React.JSX.Element {
@@ -52,16 +53,21 @@ export default function HomeRadarScreen(): React.JSX.Element {
     }
     setLoadError(null);
     try {
-      const [clients, activeJobs, quotedJobs, invoicedJobs] = await Promise.all([
-        repositories.clients.listAll(),
-        repositories.jobs.listByStatus('active'),
-        repositories.jobs.listByStatus('quoted'),
-        repositories.jobs.listByStatus('invoiced'),
-      ]);
+      const [clients, activeJobs, quotedJobs, invoicedJobs, paidJobs] =
+        await Promise.all([
+          repositories.clients.listAll(),
+          repositories.jobs.listByStatus('active'),
+          repositories.jobs.listByStatus('quoted'),
+          repositories.jobs.listByStatus('invoiced'),
+          repositories.jobs.listByStatus('paid'),
+        ]);
 
-      const allJobs: Job[] = [...activeJobs, ...quotedJobs, ...invoicedJobs].sort(
-        (a, b) => b.updated_at.localeCompare(a.updated_at)
-      );
+      const allJobs: Job[] = [
+        ...activeJobs,
+        ...quotedJobs,
+        ...invoicedJobs,
+        ...paidJobs,
+      ].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 
       const lineItemsByJobId: Record<string, readonly LineItem[]> = {};
       const documentsByJobId: Record<string, readonly DocumentRecord[]> = {};
@@ -115,6 +121,9 @@ export default function HomeRadarScreen(): React.JSX.Element {
     if (activeTab === 'unpaid') {
       return radar.unpaid;
     }
+    if (activeTab === 'paid') {
+      return radar.paid;
+    }
     return radar.active;
   }, [activeTab, radar]);
 
@@ -158,12 +167,20 @@ export default function HomeRadarScreen(): React.JSX.Element {
             {(profile?.trade_pack ?? 'general').toUpperCase()} • OFFLINE VAULT
           </Text>
         </View>
-        <FieldButton
-          label="PROFILE"
-          variant="secondary"
-          onPress={() => router.push('/onboarding')}
-          style={styles.profileButton}
-        />
+        <View style={styles.headerActions}>
+          <FieldButton
+            label="BAS ZIP"
+            variant="outline"
+            onPress={() => router.push('/bas-export')}
+            style={styles.basButton}
+          />
+          <FieldButton
+            label="PROFILE"
+            variant="secondary"
+            onPress={() => router.push('/onboarding')}
+            style={styles.profileButton}
+          />
+        </View>
       </View>
 
       {/* Total $ Unpaid Summary Banner */}
@@ -179,13 +196,14 @@ export default function HomeRadarScreen(): React.JSX.Element {
         </Text>
       </View>
 
-      {/* 3-Tab Radar Bar */}
+      {/* 4-Tab Radar Bar */}
       <View style={styles.tabBar}>
         {(
           [
             { key: 'active', label: `ACTIVE (${radar.active.length})` },
             { key: 'quotes', label: `QUOTES (${radar.quotes.length})` },
             { key: 'unpaid', label: `UNPAID (${radar.unpaid.length})` },
+            { key: 'paid', label: `PAID (${radar.paid.length})` },
           ] as const
         ).map((tab) => {
           const selected = activeTab === tab.key;
@@ -302,6 +320,17 @@ export default function HomeRadarScreen(): React.JSX.Element {
                               : 'DUE TODAY'}
                           </Text>
                         </View>
+                      ) : activeTab === 'paid' ? (
+                        <View style={[styles.overdueBadge, styles.paidBadge]}>
+                          <Text
+                            style={[
+                              styles.overdueBadgeText,
+                              styles.overdueTextDark,
+                            ]}
+                          >
+                            PAID
+                          </Text>
+                        </View>
                       ) : null}
                     </View>
                   </Pressable>
@@ -369,8 +398,18 @@ const styles = StyleSheet.create({
     marginTop: 2,
     letterSpacing: 0.6,
   },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  basButton: {
+    minWidth: 96,
+    paddingHorizontal: 10,
+  },
   profileButton: {
-    minWidth: 106,
+    minWidth: 96,
+    paddingHorizontal: 10,
   },
   unpaidBanner: {
     marginHorizontal: ERGONOMICS.SPACING_MD,
@@ -491,6 +530,9 @@ const styles = StyleSheet.create({
   },
   overdueBadgeToday: {
     backgroundColor: FIELD_COLORS.amber,
+  },
+  paidBadge: {
+    backgroundColor: FIELD_COLORS.successGreen,
   },
   overdueBadgeText: {
     color: FIELD_COLORS.text,

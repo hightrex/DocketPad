@@ -274,6 +274,20 @@ export class PhotosRepository {
   }
 }
 
+interface RawDocumentRow extends Omit<DocumentRecord, 'gst_registered'> {
+  gst_registered: number | boolean | null;
+}
+
+function mapDocumentRow(row: RawDocumentRow): DocumentRecord {
+  return {
+    ...row,
+    gst_registered:
+      row.gst_registered === null || row.gst_registered === undefined
+        ? null
+        : intToBool(row.gst_registered),
+  };
+}
+
 export class DocumentsRepository {
   constructor(private readonly db: DatabaseExecutor) {}
 
@@ -284,17 +298,20 @@ export class DocumentsRepository {
 
   async getById(id: string): Promise<DocumentRecord | null> {
     const q = documentQueries.getById(id);
-    return this.db.getFirstAsync<DocumentRecord>(q.sql, q.params);
+    const row = await this.db.getFirstAsync<RawDocumentRow>(q.sql, q.params);
+    return row ? mapDocumentRow(row) : null;
   }
 
   async listByJobId(jobId: string): Promise<DocumentRecord[]> {
     const q = documentQueries.listByJobId(jobId);
-    return this.db.getAllAsync<DocumentRecord>(q.sql, q.params);
+    const rows = await this.db.getAllAsync<RawDocumentRow>(q.sql, q.params);
+    return rows.map(mapDocumentRow);
   }
 
   async listByStatus(status: DocumentStatus): Promise<DocumentRecord[]> {
     const q = documentQueries.listByStatus(status);
-    return this.db.getAllAsync<DocumentRecord>(q.sql, q.params);
+    const rows = await this.db.getAllAsync<RawDocumentRow>(q.sql, q.params);
+    return rows.map(mapDocumentRow);
   }
 
   async update(id: string, patch: DocumentPatch): Promise<boolean> {

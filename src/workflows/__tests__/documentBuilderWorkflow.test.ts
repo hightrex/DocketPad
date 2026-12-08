@@ -589,4 +589,165 @@ describe('Quote/Invoice Builder Workflows, Audit-Safe Triggers & Share Handoff',
       )
     ).rejects.toThrow(SandboxViolationError);
   });
+
+  it('keeps paid jobs in radar.paid, keeps jobs with unpaid invoices in radar.unpaid, caps partial credit note GST (#8), and freezes signature_path in trigger (#9)', async () => {
+    const repos = createRepositories(executor);
+    await saveOnboardingBusinessProfile(repos, {
+      name: 'Apex Sparky Pty Ltd',
+      abn: '51 824 753 556',
+      gst_registered: true,
+      trade_pack: 'sparky',
+      licence_no: 'EC-111',
+      payid: '0412345678',
+      bsb: '062-000',
+      acc: '12345678',
+      biometric_lock_enabled: false,
+    });
+
+    const { job, client } = await ensureJobPersistedWithClient(executor, repos, {
+      existingJobId: null,
+      newClient: {
+        name: 'Mixed Supply Client',
+        phone: '0411 222 333',
+        address: '10 Test St',
+        abn: '',
+      },
+      notes: 'Mixed GST + GST-free disbursement',
+      nowIso: '2026-12-06T08:00:00.000Z',
+      generateId: nextId,
+    });
+
+    // $110 taxable ($10 GST) + $550 GST-free disbursement ($0 GST) = $660 total, $10 GST
+    await addLineItemToJob(executor, repos, {
+      jobId: job.id,
+      input: {
+        type: 'labour',
+        description: 'Taxable Labour',
+        qtyInput: '1',
+        unitPriceInput: '110.00',
+        is_tax_inclusive: true,
+        gst_applicable: true,
+      },
+      nowIso: '2026-12-06T08:05:00.000Z',
+      generateId: nextId,
+    });
+    await addLineItemToJob(executor, repos, {
+      jobId: job.id,
+      input: {
+        type: 'allowance',
+        description: 'GST-Free Council Fee',
+        qtyInput: '1',
+        unitPriceInput: '550.00',
+        is_tax_inclusive: true,
+        gst_applicable: false,
+      },
+      nowIso: '2026-12-06T08:06:00.000Z',
+      generateId: nextId,
+    });
+
+    const issued = await issueDocumentForJob(executor, repos, {
+      jobId: job.id,
+      docType: 'invoice',
+      nowIso: '2026-12-06T09:00:00.000Z',
+      generateId: nextId,
+    });
+    expect(issued.document.total_cents).toBe(66000);
+    expect(issued.document.gst_cents).toBe(1000);
+    expect(issued.document.gst_registered).toBe(true);
+
+    // #9: Issued invoice signature_path is frozen by trg_documents_freeze_issued
+    await expect(
+      repos.documents.update(issued.document.id, {
+        signature_path: 'file:///sandbox/fake.png',
+      })
+    ).rejects.toThrow(/ATO audit trail/i);
+
+    // #8: Issuing a $550.00 partial credit note cannot exceed the $10.00 invoice GST
+    const cn1 = await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: issued.document.id,
+      reason: 'Refund disbursement',
+      creditAmountCents: 55000,
+      nowIso: '2026-12-06T10:00:00.000Z',
+      generateId: nextId,
+    });
+    expect(cn1.creditNote.total_cents).toBe(55000);
+    expect(cn1.creditNote.gst_cents).toBe(1000);
+    expect(cn1.creditNote.subtotal_cents).toBe(54000);
+
+    // Second credit note for the remaining $110.00 has $0 GST left to credit
+    const cn2 = await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: issued.document.id,
+      reason: 'Remaining balance credit',
+      creditAmountCents: 11000,
+      nowIso: '2026-12-06T11:00:00.000Z',
+      generateId: nextId,
+    });
+    expect(cn2.creditNote.total_cents).toBe(11000);
+    expect(cn2.creditNote.gst_cents).toBe(0);
+    expect(cn2.creditNote.subtotal_cents).toBe(11000);
+
+    // #1: Paid job appears in radar.paid
+    const paidJob = (await repos.jobs.getById(job.id))!;
+    expect(paidJob.status).toBe('paid');
+    const paidRadar = buildHomeRadarModel({
+      jobs: [paidJob],
+      clients: [client],
+      lineItemsByJobId: { [job.id]: await repos.lineItems.listByJobId(job.id) },
+      documentsByJobId: { [job.id]: await repos.documents.listByJobId(job.id) },
+      gstRegistered: true,
+    });
+    expect(paidRadar.paid).toHaveLength(1);
+    expect(paidRadar.paid[0]?.docNumber).toBe(issued.document.doc_number);
+
+    // #1: If a job has status='paid' but an unpaid invoice, radar still keeps it in unpaid
+    const { job: job2, client: client2 } = await ensureJobPersistedWithClient(
+      executor,
+      repos,
+      {
+        existingJobId: null,
+        newClient: {
+          name: 'Unpaid Guard Client',
+          phone: '',
+          address: '',
+          abn: '',
+        },
+        notes: 'Test guard',
+        nowIso: '2026-12-06T08:00:00.000Z',
+        generateId: nextId,
+      }
+    );
+    await addLineItemToJob(executor, repos, {
+      jobId: job2.id,
+      input: {
+        type: 'labour',
+        description: 'Work',
+        qtyInput: '1',
+        unitPriceInput: '220.00',
+        is_tax_inclusive: true,
+        gst_applicable: true,
+      },
+      nowIso: '2026-12-06T08:05:00.000Z',
+      generateId: nextId,
+    });
+    await issueDocumentForJob(executor, repos, {
+      jobId: job2.id,
+      docType: 'invoice',
+      nowIso: '2026-12-06T09:00:00.000Z',
+      generateId: nextId,
+    });
+    await repos.jobs.update(job2.id, {
+      status: 'paid',
+      updated_at: '2026-12-06T09:30:00.000Z',
+    });
+    const guardRadar = buildHomeRadarModel({
+      jobs: [(await repos.jobs.getById(job2.id))!],
+      clients: [client2],
+      lineItemsByJobId: { [job2.id]: await repos.lineItems.listByJobId(job2.id) },
+      documentsByJobId: { [job2.id]: await repos.documents.listByJobId(job2.id) },
+      gstRegistered: true,
+    });
+    expect(guardRadar.unpaid).toHaveLength(1);
+    expect(guardRadar.paid).toHaveLength(0);
+    expect(guardRadar.totalUnpaidCents).toBe(22000);
+  });
 });

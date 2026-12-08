@@ -30,6 +30,7 @@ import {
   SQL_VERIFY_KEY_INTEGRITY,
   SqlBindScalar,
   SqlCipherUnavailableError,
+  wrapExecutorWithSerialization,
 } from '../index';
 
 const INJECTION_PAYLOAD = "O'Brien'; DROP TABLE clients;--";
@@ -403,6 +404,7 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       expect(callLog[9]).toBe('BEGIN_EXCLUSIVE_TX');
       expect(callLog).toContain('PRAGMA user_version = 1;');
       expect(callLog).toContain('PRAGMA user_version = 2;');
+      expect(callLog).toContain('PRAGMA user_version = 3;');
       expect(callLog[callLog.length - 1]).toBe('COMMIT_EXCLUSIVE_TX');
     });
 
@@ -524,6 +526,57 @@ describe('Parameterized SQL Query Builder Safety & SQLCipher Bootstrap', () => {
       const profile = await repos.businessProfile.get();
       expect(profile?.gst_registered).toBe(true);
       expect(profile?.biometric_lock_enabled).toBe(false);
+    });
+
+    it('serializes non-transactional queries and WAL checkpoints so they never interleave inside an active transaction (#7)', async () => {
+      const events: string[] = [];
+      let inTx = false;
+
+      const rawExecutor: DatabaseExecutor = {
+        async execAsync(sql: string) {
+          events.push(`exec:${inTx ? 'IN_TX' : 'OUT_TX'}:${sql}`);
+        },
+        async runAsync(sql: string) {
+          events.push(`run:${inTx ? 'IN_TX' : 'OUT_TX'}:${sql}`);
+          return { changes: 1, lastInsertRowId: 1 };
+        },
+        async getFirstAsync() {
+          return null;
+        },
+        async getAllAsync() {
+          return [];
+        },
+        async withTransactionAsync(task) {
+          inTx = true;
+          events.push('tx:BEGIN');
+          await task(rawExecutor);
+          events.push('tx:COMMIT');
+          inTx = false;
+        },
+        async closeAsync() {
+          events.push('close');
+        },
+      };
+
+      const serialized = wrapExecutorWithSerialization(rawExecutor);
+      const txPromise = serialized.withTransactionAsync(async (tx) => {
+        await tx.runAsync('INSERT INTO jobs ...', []);
+        await new Promise((r) => setTimeout(r, 20));
+        await tx.runAsync('INSERT INTO line_items ...', []);
+      });
+      const concurrentRun = serialized.runAsync('UPDATE jobs SET notes = ?', ['auto']);
+      const concurrentCheckpoint = serialized.execAsync(PRAGMA_WAL_CHECKPOINT_TRUNCATE);
+
+      await Promise.all([txPromise, concurrentRun, concurrentCheckpoint]);
+
+      expect(events).toEqual([
+        'tx:BEGIN',
+        'run:IN_TX:INSERT INTO jobs ...',
+        'run:IN_TX:INSERT INTO line_items ...',
+        'tx:COMMIT',
+        'run:OUT_TX:UPDATE jobs SET notes = ?',
+        `exec:OUT_TX:${PRAGMA_WAL_CHECKPOINT_TRUNCATE}`,
+      ]);
     });
   });
 });
