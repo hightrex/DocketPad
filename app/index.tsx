@@ -175,9 +175,9 @@ export default function HomeRadarScreen(): React.JSX.Element {
             style={styles.basButton}
           />
           <FieldButton
-            label="PROFILE"
+            label="SETTINGS"
             variant="secondary"
-            onPress={() => router.push('/onboarding')}
+            onPress={() => router.push('/settings')}
             style={styles.profileButton}
           />
         </View>

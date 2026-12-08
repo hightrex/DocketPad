@@ -10,6 +10,9 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "au.com.docketpad.app",
+      "infoPlist": {
+        "NSFaceIDUsageDescription": "Allow DocketPad to unlock your encrypted jobs, invoices, and bank details with Face ID."
+      },
       "config": {
         "usesNonExemptEncryption": false
       }

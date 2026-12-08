@@ -35,6 +35,7 @@ import {
   applyMarkupCents,
   calculateDocumentTotals,
   calculateRiggerShiftBreakdown,
+  canUseTradePack,
   createEmptyRiggerMeta,
   formatCentsToDollars,
   MAX_LENGTHS,
@@ -76,7 +77,7 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   const router = useRouter();
   const navigation = useNavigation();
   const params = useLocalSearchParams<{ id?: string }>();
-  const { isReady, executor, repositories, profile } = useDocketPad();
+  const { isReady, executor, repositories, profile, entitlement } = useDocketPad();
 
   const initialRouteId =
     typeof params.id === 'string' && params.id !== 'new' ? params.id : null;
@@ -1328,7 +1329,11 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
 
           {/* MODULAR TRADE PACK SECTION */}
           <TradePackWorkspaceCard
-            tradePack={profile?.trade_pack ?? 'general'}
+            tradePack={
+              profile?.trade_pack && canUseTradePack(entitlement, profile.trade_pack)
+                ? profile.trade_pack
+                : 'general'
+            }
             tradeMeta={tradeMeta}
             onChangeTradeMeta={handleTradeMetaChange}
             onAddAuthorisedLineItem={handleAddAuthorisedLineItem}

@@ -17,7 +17,7 @@ import {
   FieldToggleRow,
 } from '../src/components';
 import type { TradePack } from '../src/db';
-import { MAX_LENGTHS } from '../src/domain';
+import { canUseTradePack, MAX_LENGTHS } from '../src/domain';
 import { useDocketPad } from '../src/state/DocketPadContext';
 import { ERGONOMICS, FIELD_COLORS } from '../src/theme/tokens';
 import { FormValidationError } from '../src/workflows/jobWorkspaceService';
@@ -37,7 +37,8 @@ const TRADE_PACK_OPTIONS: readonly TradePackOption[] = [
 
 export default function OnboardingScreen(): React.JSX.Element {
   const router = useRouter();
-  const { profile, saveProfile, skipOnboarding } = useDocketPad();
+  const { profile, entitlement, saveProfile, skipOnboarding } = useDocketPad();
+  const [tradePackNotice, setTradePackNotice] = useState<string | null>(null);
 
   const [name, setName] = useState(profile?.name ?? '');
   const [abn, setAbn] = useState(profile?.abn ?? '');
@@ -183,15 +184,28 @@ export default function OnboardingScreen(): React.JSX.Element {
           <View style={styles.tradeGrid}>
             {TRADE_PACK_OPTIONS.map((option) => {
               const selected = tradePack === option.id;
+              const unlocked =
+                canUseTradePack(entitlement, option.id) ||
+                profile?.trade_pack === option.id;
               return (
                 <Pressable
                   key={option.id}
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
-                  onPress={() => setTradePack(option.id)}
+                  onPress={() => {
+                    if (!unlocked) {
+                      setTradePackNotice(
+                        `${option.label} Trade Pack is included in DocketPad Pro (one-time unlock in Settings). General Trade Pack is always free.`
+                      );
+                      return;
+                    }
+                    setTradePackNotice(null);
+                    setTradePack(option.id);
+                  }}
                   style={({ pressed }) => [
                     styles.tradeCard,
                     selected && styles.tradeCardSelected,
+                    !unlocked && styles.tradeCardLocked,
                     pressed && styles.pressed,
                   ]}
                 >
@@ -202,6 +216,7 @@ export default function OnboardingScreen(): React.JSX.Element {
                     ]}
                   >
                     {option.label.toUpperCase()}
+                    {!unlocked ? ' • PRO' : ''}
                   </Text>
                   <Text
                     style={[
@@ -215,6 +230,17 @@ export default function OnboardingScreen(): React.JSX.Element {
               );
             })}
           </View>
+          {tradePackNotice ? (
+            <View style={styles.proNoticeBox}>
+              <Text style={styles.proNoticeText}>{tradePackNotice}</Text>
+              <FieldButton
+                label="UNLOCK PRO IN SETTINGS"
+                variant="outline"
+                onPress={() => router.push('/settings')}
+                style={styles.proNoticeBtn}
+              />
+            </View>
+          ) : null}
 
           <FieldTextInput
             label="Business Name"
@@ -397,6 +423,26 @@ const styles = StyleSheet.create({
   tradeCardSelected: {
     backgroundColor: FIELD_COLORS.amber,
     borderColor: FIELD_COLORS.amber,
+  },
+  tradeCardLocked: {
+    opacity: 0.72,
+  },
+  proNoticeBox: {
+    backgroundColor: '#2A1803',
+    borderWidth: 1,
+    borderColor: FIELD_COLORS.amber,
+    borderRadius: ERGONOMICS.RADIUS,
+    padding: 12,
+    marginBottom: ERGONOMICS.SPACING_MD,
+  },
+  proNoticeText: {
+    color: FIELD_COLORS.text,
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 8,
+  },
+  proNoticeBtn: {
+    minHeight: 44,
   },
   pressed: {
     opacity: 0.85,

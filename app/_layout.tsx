@@ -1,7 +1,7 @@
 import { Stack, useRouter, useSegments } from 'expo-router';
 import * as ScreenCapture from 'expo-screen-capture';
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -13,8 +13,15 @@ import {
 } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { FieldButton } from '../src/components';
 import { checkpointEncryptedDatabase } from '../src/db/client';
-import { logger, syncAppSwitcherPrivacyGuard } from '../src/security';
+import {
+  logger,
+  shouldLockOnAppStateChange,
+  shouldPromptBiometricOnResume,
+  syncAppSwitcherPrivacyGuard,
+} from '../src/security';
+import { promptExpoAppUnlock } from '../src/security/expoAppLock';
 import { purgeExpoExportCache } from '../src/security/expoCachePurge';
 import { DocketPadProvider, useDocketPad } from '../src/state/DocketPadContext';
 import { FIELD_COLORS } from '../src/theme/tokens';
@@ -24,8 +31,37 @@ function RootNavigator(): React.JSX.Element {
   const router = useRouter();
   const segments = useSegments();
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState);
+  const [isLocked, setIsLocked] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [unlocking, setUnlocking] = useState(false);
+
+  const prevAppStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const unlockingRef = useRef(false);
+  const coldStartLockCheckedRef = useRef(false);
 
   const privacyEnabled = Boolean(profile?.biometric_lock_enabled);
+
+  const triggerUnlockPrompt = useCallback(async () => {
+    if (unlockingRef.current) {
+      return;
+    }
+    unlockingRef.current = true;
+    setUnlocking(true);
+    setUnlockError(null);
+    try {
+      const result = await promptExpoAppUnlock('Unlock DocketPad');
+      if (result.unlocked) {
+        setIsLocked(false);
+        setUnlockError(null);
+      } else {
+        setIsLocked(true);
+        setUnlockError(result.errorMessage);
+      }
+    } finally {
+      unlockingRef.current = false;
+      setUnlocking(false);
+    }
+  }, []);
 
   // App-Switcher Privacy Guard: iOS app-switcher protection / screen capture block & Android FLAG_SECURE.
   useEffect(() => {
@@ -39,17 +75,40 @@ function RootNavigator(): React.JSX.Element {
     );
   }, [isReady, privacyEnabled]);
 
-  // Sweep stale temp export PDFs on cold app launch.
+  // Cold launch lock gate when biometric_lock_enabled is ON, and immediate unlock if toggled OFF.
+  useEffect(() => {
+    if (!isReady || error !== null) {
+      return;
+    }
+    if (!privacyEnabled) {
+      setIsLocked(false);
+      setUnlockError(null);
+      coldStartLockCheckedRef.current = true;
+      return;
+    }
+    if (!coldStartLockCheckedRef.current) {
+      coldStartLockCheckedRef.current = true;
+      setIsLocked(true);
+      triggerUnlockPrompt().catch(() => {
+        logger.warn('Cold launch biometric prompt failed');
+      });
+    }
+  }, [isReady, error, privacyEnabled, triggerUnlockPrompt]);
+
+  // Sweep stale temp export PDFs/backups on cold app launch.
   useEffect(() => {
     purgeExpoExportCache('cold_launch').catch(() => {
       logger.warn('Failed to purge temp export cache on cold launch');
     });
   }, []);
 
-  // Flush & truncate encrypted SQLite WAL and sweep stale export PDFs on backgrounding.
+  // Flush & truncate encrypted SQLite WAL, sweep export cache, and enforce Biometric App Lock across AppState changes.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
+      const prevState = prevAppStateRef.current;
+      prevAppStateRef.current = nextState;
       setAppState(nextState);
+
       if (nextState === 'background') {
         checkpointEncryptedDatabase().catch(() => {
           logger.warn('Failed to checkpoint encrypted DB on background');
@@ -58,11 +117,29 @@ function RootNavigator(): React.JSX.Element {
           logger.warn('Failed to purge temp export cache on background');
         });
       }
+
+      if (shouldLockOnAppStateChange(prevState, nextState, privacyEnabled)) {
+        setIsLocked(true);
+        setUnlockError(null);
+      }
+
+      if (
+        shouldPromptBiometricOnResume(
+          prevState,
+          nextState,
+          true,
+          privacyEnabled
+        )
+      ) {
+        triggerUnlockPrompt().catch(() => {
+          logger.warn('Resume biometric prompt failed');
+        });
+      }
     });
     return () => {
       subscription.remove();
     };
-  }, []);
+  }, [privacyEnabled, triggerUnlockPrompt]);
 
   // Zero-login onboarding redirect on first launch when no business profile exists yet.
   useEffect(() => {
@@ -94,6 +171,7 @@ function RootNavigator(): React.JSX.Element {
   }
 
   const showPrivacyCurtain = privacyEnabled && appState !== 'active';
+  const showLockScreen = privacyEnabled && isLocked && appState === 'active';
 
   return (
     <View style={styles.flex}>
@@ -107,6 +185,30 @@ function RootNavigator(): React.JSX.Element {
         <View pointerEvents="none" style={styles.privacyCurtain}>
           <Text style={styles.curtainTitle}>DOCKETPAD</Text>
           <Text style={styles.curtainSubtitle}>PRIVACY GUARD ACTIVE</Text>
+        </View>
+      ) : null}
+      {showLockScreen ? (
+        <View style={styles.lockOverlay}>
+          <Text style={styles.curtainTitle}>DOCKETPAD LOCKED</Text>
+          <Text style={styles.curtainSubtitle}>
+            BIOMETRIC / DEVICE PIN REQUIRED
+          </Text>
+          <Text style={styles.lockHint}>
+            Verify with Face ID, Touch ID, or your device passcode to view jobs, invoices, and bank details.
+          </Text>
+          {unlockError ? (
+            <Text style={styles.lockError}>{unlockError}</Text>
+          ) : null}
+          <FieldButton
+            label="UNLOCK WITH FACE ID / PIN"
+            variant="primary"
+            size="large"
+            loading={unlocking}
+            onPress={() => {
+              triggerUnlockPrompt().catch(() => undefined);
+            }}
+            style={styles.unlockBtn}
+          />
         </View>
       ) : null}
     </View>
@@ -174,5 +276,33 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     marginTop: 8,
     letterSpacing: 1,
+  },
+  lockOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: FIELD_COLORS.bg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    zIndex: 9999,
+  },
+  lockHint: {
+    color: FIELD_COLORS.textSecondary,
+    fontSize: 15,
+    fontWeight: '600',
+    textAlign: 'center',
+    marginTop: 14,
+    marginBottom: 22,
+    lineHeight: 22,
+    maxWidth: 340,
+  },
+  lockError: {
+    color: FIELD_COLORS.dangerRed,
+    fontSize: 14,
+    fontWeight: '800',
+    textAlign: 'center',
+    marginBottom: 16,
+  },
+  unlockBtn: {
+    minWidth: 260,
   },
 });

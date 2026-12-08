@@ -544,6 +544,13 @@ WHERE id = ?;`;
 
 const SQL_DELETE_DOCUMENT = `DELETE FROM documents WHERE id = ?;`;
 
+const SQL_COUNT_ISSUED_INVOICES_IN_RANGE = `SELECT COUNT(*) AS count
+FROM documents
+WHERE doc_type = ?
+  AND status <> ?
+  AND issued_at >= ?
+  AND issued_at < ?;`;
+
 export const documentQueries = {
   insert(doc: DocumentRecord): ParameterizedQuery {
     const subtotalCents = assertNonNegativeIntegerCents(
@@ -670,6 +677,18 @@ export const documentQueries = {
 
   deleteById(id: string): ParameterizedQuery {
     return buildParameterizedQuery(SQL_DELETE_DOCUMENT, [id]);
+  },
+
+  countIssuedInvoicesInRange(
+    startIso: string,
+    endExclusiveIso: string
+  ): ParameterizedQuery {
+    return buildParameterizedQuery(SQL_COUNT_ISSUED_INVOICES_IN_RANGE, [
+      'invoice',
+      'draft',
+      startIso,
+      endExclusiveIso,
+    ]);
   },
 };
 

@@ -42,8 +42,13 @@ import {
   buildSmsUrl,
   calculateDocumentTotals,
   calculateRiggerShiftBreakdown,
+  canUseQuickKits,
+  canUseTradePack,
   createEmptyRiggerMeta,
+  evaluateMonthlyInvoiceAllowance,
   formatCentsToDollars,
+  FREE_MONTHLY_ISSUED_INVOICE_LIMIT,
+  getCalendarMonthBounds,
   getDefaultQuickKitsForTradePack,
   isBuyerIdentityMissing,
   isValidAustralianAbn,
@@ -51,10 +56,12 @@ import {
   parseDollarsToCents,
   parseJobTradeMeta,
   parseQuickKitItems,
+  ProFeatureRequiredError,
   serializeJobTradeMeta,
   sumActiveCreditsForInvoice,
   validatePaymentAmountInput,
   type JobTradeMeta,
+  type MonthlyInvoiceAllowance,
 } from '../../src/domain';
 import type { SignatureKioskPurpose } from '../../src/media/signatureSandbox';
 import {
@@ -103,7 +110,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   const params = useLocalSearchParams<{ jobId?: string }>();
   const jobId = typeof params.jobId === 'string' ? params.jobId : '';
 
-  const { isReady, executor, repositories, profile, refreshProfile } =
+  const { isReady, executor, repositories, profile, entitlement, refreshProfile } =
     useDocketPad();
 
   const [job, setJob] = useState<Job | null>(null);
@@ -152,6 +159,9 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
+  const [monthlyAllowance, setMonthlyAllowance] =
+    useState<MonthlyInvoiceAllowance | null>(null);
+  const [proPromptReason, setProPromptReason] = useState<string | null>(null);
 
   const actionLockRef = useRef(false);
   const hasLoadedOnceRef = useRef(false);
@@ -174,14 +184,34 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
           setLoading(false);
           return;
         }
-        const [loadedClient, loadedItems, loadedPhotos, loadedDocs, loadedKits] =
-          await Promise.all([
-            repositories.clients.getById(loadedJob.client_id),
-            repositories.lineItems.listByJobId(loadedJob.id),
-            repositories.photos.listByJobId(loadedJob.id),
-            repositories.documents.listByJobId(loadedJob.id),
-            repositories.quickKits.listAll(),
-          ]);
+        const nowIso = new Date().toISOString();
+        const bounds = getCalendarMonthBounds(nowIso);
+        const [
+          loadedClient,
+          loadedItems,
+          loadedPhotos,
+          loadedDocs,
+          loadedKits,
+          monthlyUsed,
+        ] = await Promise.all([
+          repositories.clients.getById(loadedJob.client_id),
+          repositories.lineItems.listByJobId(loadedJob.id),
+          repositories.photos.listByJobId(loadedJob.id),
+          repositories.documents.listByJobId(loadedJob.id),
+          repositories.quickKits.listAll(),
+          repositories.documents.countIssuedInvoicesInRange(
+            bounds.startIso,
+            bounds.endExclusiveIso
+          ),
+        ]);
+
+        setMonthlyAllowance(
+          evaluateMonthlyInvoiceAllowance({
+            entitlement,
+            issuedInvoicesThisMonth: monthlyUsed,
+            nowIso,
+          })
+        );
 
         setJob(loadedJob);
         setClient(loadedClient);
@@ -213,7 +243,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
         setLoading(false);
       }
     },
-    [repositories, jobId]
+    [repositories, jobId, entitlement]
   );
 
   useEffect(() => {
@@ -504,6 +534,13 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   };
 
   const handleApplyQuickKit = async (kit: QuickKit) => {
+    if (!canUseQuickKits(entitlement)) {
+      setKitModalVisible(false);
+      setProPromptReason(
+        'Quick Kits are included in DocketPad Pro (one-time unlock, no subscriptions).'
+      );
+      return;
+    }
     if (!executor || !repositories || !job || actionLockRef.current) {
       return;
     }
@@ -534,6 +571,13 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
   };
 
   const handleSaveCustomKit = async () => {
+    if (!canUseQuickKits(entitlement)) {
+      setKitModalVisible(false);
+      setProPromptReason(
+        'Saving custom Quick Kits is included in DocketPad Pro (one-time unlock, no subscriptions).'
+      );
+      return;
+    }
     if (!repositories || actionLockRef.current) {
       return;
     }
@@ -593,6 +637,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
     actionLockRef.current = true;
     setBusyAction(`issue-${docType}`);
     setBannerError(null);
+    setProPromptReason(null);
     try {
       const result = await issueDocumentForJob(executor, repositories, {
         jobId: job.id,
@@ -603,14 +648,19 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
             : null,
         nowIso: new Date().toISOString(),
         generateId: () => Crypto.randomUUID(),
+        entitlement,
       });
       await refreshProfile();
       await loadBuilderData(result.document.id);
       showSuccess(`Issued ${result.document.doc_number}.`);
     } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : `Unable to issue ${docType}.`
-      );
+      if (err instanceof ProFeatureRequiredError) {
+        setProPromptReason(err.message);
+      } else {
+        setBannerError(
+          err instanceof Error ? err.message : `Unable to issue ${docType}.`
+        );
+      }
     } finally {
       actionLockRef.current = false;
       setBusyAction(null);
@@ -624,6 +674,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
     actionLockRef.current = true;
     setBusyAction('convert-quote');
     setBannerError(null);
+    setProPromptReason(null);
     try {
       const result = await convertQuoteToInvoice(executor, repositories, {
         quoteId: activeQuote.id,
@@ -633,6 +684,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
           null,
         nowIso: new Date().toISOString(),
         generateId: () => Crypto.randomUUID(),
+        entitlement,
       });
       await refreshProfile();
       await loadBuilderData(result.invoice.id);
@@ -640,11 +692,15 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
         `Converted ${activeQuote.doc_number} -> ${result.invoice.doc_number}.`
       );
     } catch (err) {
-      setBannerError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to convert quote to invoice.'
-      );
+      if (err instanceof ProFeatureRequiredError) {
+        setProPromptReason(err.message);
+      } else {
+        setBannerError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to convert quote to invoice.'
+        );
+      }
     } finally {
       actionLockRef.current = false;
       setBusyAction(null);
@@ -817,6 +873,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
           relatedDocNumber: relatedDoc?.doc_number ?? null,
           creditedCents: selectedDocCreditedCents,
           generatedAtIso: new Date().toISOString(),
+          isPro: entitlement.isPro,
         },
         expoPdfGeneratorRuntime
       );
@@ -1060,6 +1117,27 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
             <Text style={styles.errorBannerText}>{bannerError}</Text>
           </View>
         ) : null}
+        {proPromptReason ? (
+          <View style={styles.atoWarningBanner}>
+            <Text style={styles.atoWarningTitle}>
+              DOCKETPAD PRO FEATURE (ONE-TIME UNLOCK)
+            </Text>
+            <Text style={styles.atoWarningBody}>{proPromptReason}</Text>
+            <FieldButton
+              label="VIEW PRO UNLOCK IN SETTINGS"
+              variant="primary"
+              onPress={() => router.push('/settings')}
+            />
+          </View>
+        ) : null}
+        {!entitlement.isPro && monthlyAllowance ? (
+          <View style={styles.infoBanner}>
+            <Text style={styles.infoBannerText}>
+              Free Tier: {monthlyAllowance.usedCount}/
+              {FREE_MONTHLY_ISSUED_INVOICE_LIMIT} invoices issued this month • Unlimited jobs, quotes &amp; existing PDF exports.
+            </Text>
+          </View>
+        ) : null}
         {bannerSuccess ? (
           <View style={styles.successBanner}>
             <Text style={styles.successBannerText}>{bannerSuccess}</Text>
@@ -1078,9 +1156,15 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
                 1. LINE ITEMS ({lineItems.length})
               </Text>
               <FieldButton
-                label="+ QUICK KIT"
+                label={canUseQuickKits(entitlement) ? '+ QUICK KIT' : '🔒 QUICK KIT (PRO)'}
                 variant="outline"
                 onPress={() => {
+                  if (!canUseQuickKits(entitlement)) {
+                    setProPromptReason(
+                      'Quick Kits (1-tap parts & labour bundles) are included in DocketPad Pro — one-time purchase, no subscriptions.'
+                    );
+                    return;
+                  }
                   setKitError(null);
                   setKitModalVisible(true);
                 }}
@@ -1310,7 +1394,8 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
                 disabled={lineItems.length === 0 && !selectedDoc}
                 onPress={() => setKioskPurpose('approve_quote')}
               />
-              {profile?.trade_pack === 'rigger' ? (
+              {profile?.trade_pack === 'rigger' &&
+              canUseTradePack(entitlement, 'rigger') ? (
                 <FieldButton
                   label="✍️ SIGN SUPERVISOR TIMESHEET (LOCKED KIOSK)"
                   variant="outline"

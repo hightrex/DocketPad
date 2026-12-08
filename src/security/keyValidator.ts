@@ -54,12 +54,35 @@ export function assertValidHexKey(candidate: unknown): asserts candidate is stri
 }
 
 /**
+ * Converts a validated 64-character hex key into a 32-byte Uint8Array.
+ */
+export function hexKeyToBytes(hexKey: string): Uint8Array {
+  assertValidHexKey(hexKey);
+  const normalized = hexKey.toLowerCase();
+  const bytes = new Uint8Array(EXPECTED_KEY_BYTE_LENGTH);
+  for (let i = 0; i < EXPECTED_KEY_BYTE_LENGTH; i += 1) {
+    const byteVal = Number.parseInt(normalized.slice(i * 2, i * 2 + 2), 16);
+    bytes[i] = byteVal;
+  }
+  return bytes;
+}
+
+/**
  * Builds the SQLCipher raw-hex PRAGMA statement after strict hex validation.
  * Using x'<64-char-hex>' bypasses SQLCipher's startup PBKDF2 key derivation lag.
  */
 export function buildRawHexKeyPragma(hexKey: string): string {
   assertValidHexKey(hexKey);
   return `PRAGMA key = "x'${hexKey.toLowerCase()}'";`;
+}
+
+/**
+ * Builds the SQLCipher raw-hex PRAGMA rekey statement after strict hex validation.
+ * Used when re-keying a restored backup database onto a new device's hardware SecureStore key.
+ */
+export function buildRawHexRekeyPragma(hexKey: string): string {
+  assertValidHexKey(hexKey);
+  return `PRAGMA rekey = "x'${hexKey.toLowerCase()}'";`;
 }
 
 /**

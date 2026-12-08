@@ -149,11 +149,16 @@ export function assertSafeMediaFileDeletionPath(
  */
 export async function processAndSaveToSandbox(
   source: ImageSourceInput,
-  options: { readonly type: PhotoType },
+  options: { readonly type: PhotoType; readonly subFolderOverride?: 'logos' },
   runtime: PhotoSandboxRuntime
 ): Promise<SavedSandboxPhoto> {
   const safeRoot = normalizeDirPrefix(runtime.documentDirectory);
-  const subFolder = options.type === 'receipt' ? 'receipts' : 'jobs';
+  const subFolder =
+    options.subFolderOverride === 'logos'
+      ? 'logos'
+      : options.type === 'receipt'
+        ? 'receipts'
+        : 'jobs';
   const targetDir = `${safeRoot}docketpad_media/${subFolder}/`;
   assertPathInsideSandbox(targetDir, safeRoot);
 

@@ -325,6 +325,23 @@ export class DocumentsRepository {
     const res = await this.db.runAsync(q.sql, q.params);
     return res.changes > 0;
   }
+
+  async countIssuedInvoicesInRange(
+    startIso: string,
+    endExclusiveIso: string
+  ): Promise<number> {
+    const q = documentQueries.countIssuedInvoicesInRange(
+      startIso,
+      endExclusiveIso
+    );
+    const row = await this.db.getFirstAsync<{ count?: number }>(
+      q.sql,
+      q.params
+    );
+    return typeof row?.count === 'number' && Number.isSafeInteger(row.count)
+      ? row.count
+      : 0;
+  }
 }
 
 export class QuickKitsRepository {

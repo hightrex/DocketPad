@@ -15,7 +15,13 @@ import {
   type DocketPadRepositories,
 } from '../db';
 import { getEncryptedDatabase } from '../db/client';
-import type { BusinessProfileFormInput } from '../domain';
+import {
+  DEFAULT_FREE_ENTITLEMENT,
+  type BusinessProfileFormInput,
+  type EntitlementState,
+  type EntitlementTier,
+} from '../domain';
+import { expoEntitlementService } from '../domain/expoEntitlements';
 import { logger, scrubPiiString } from '../security';
 import {
   saveOnboardingBusinessProfile,
@@ -28,9 +34,15 @@ export interface DocketPadContextValue {
   readonly executor: DatabaseExecutor | null;
   readonly repositories: DocketPadRepositories | null;
   readonly profile: BusinessProfile | null;
+  readonly entitlement: EntitlementState;
   refreshProfile(): Promise<BusinessProfile | null>;
   saveProfile(input: BusinessProfileFormInput): Promise<BusinessProfile>;
   skipOnboarding(): Promise<BusinessProfile>;
+  refreshEntitlement(): Promise<EntitlementState>;
+  purchasePro(): Promise<EntitlementState>;
+  restorePro(): Promise<EntitlementState>;
+  setDevProOverride(tier: EntitlementTier | null): Promise<EntitlementState>;
+  reloadDatabase(): Promise<void>;
 }
 
 const DocketPadContext = createContext<DocketPadContextValue | null>(null);
@@ -45,6 +57,9 @@ export function DocketPadProvider({
   const [executor, setExecutor] = useState<DatabaseExecutor | null>(null);
   const [repositories, setRepositories] = useState<DocketPadRepositories | null>(null);
   const [profile, setProfile] = useState<BusinessProfile | null>(null);
+  const [entitlement, setEntitlement] = useState<EntitlementState>(
+    DEFAULT_FREE_ENTITLEMENT
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -104,13 +119,17 @@ export function DocketPadProvider({
             });
           }
         }
-        const existingProfile = await handle.repositories.businessProfile.get();
+        const [existingProfile, currentEntitlement] = await Promise.all([
+          handle.repositories.businessProfile.get(),
+          expoEntitlementService.getState().catch(() => DEFAULT_FREE_ENTITLEMENT),
+        ]);
         if (!mounted) {
           return;
         }
         setExecutor(handle.executor);
         setRepositories(handle.repositories);
         setProfile(existingProfile);
+        setEntitlement(currentEntitlement);
         setIsReady(true);
       } catch (err) {
         logger.error('Failed to initialize encrypted database');
@@ -165,6 +184,42 @@ export function DocketPadProvider({
     return skipped;
   }, [repositories]);
 
+  const refreshEntitlement = useCallback(async (): Promise<EntitlementState> => {
+    const next = await expoEntitlementService.getState();
+    setEntitlement(next);
+    return next;
+  }, []);
+
+  const purchasePro = useCallback(async (): Promise<EntitlementState> => {
+    const next = await expoEntitlementService.purchasePro();
+    setEntitlement(next);
+    return next;
+  }, []);
+
+  const restorePro = useCallback(async (): Promise<EntitlementState> => {
+    const next = await expoEntitlementService.restorePurchases();
+    setEntitlement(next);
+    return next;
+  }, []);
+
+  const setDevProOverride = useCallback(
+    async (tier: EntitlementTier | null): Promise<EntitlementState> => {
+      const next = await expoEntitlementService.setDevOverride(tier);
+      setEntitlement(next);
+      return next;
+    },
+    []
+  );
+
+  const reloadDatabase = useCallback(async (): Promise<void> => {
+    const handle = await getEncryptedDatabase();
+    const existingProfile = await handle.repositories.businessProfile.get();
+    setExecutor(handle.executor);
+    setRepositories(handle.repositories);
+    setProfile(existingProfile);
+    setError(null);
+  }, []);
+
   const value = useMemo<DocketPadContextValue>(
     () => ({
       isReady,
@@ -172,9 +227,15 @@ export function DocketPadProvider({
       executor,
       repositories,
       profile,
+      entitlement,
       refreshProfile,
       saveProfile,
       skipOnboarding,
+      refreshEntitlement,
+      purchasePro,
+      restorePro,
+      setDevProOverride,
+      reloadDatabase,
     }),
     [
       isReady,
@@ -182,9 +243,15 @@ export function DocketPadProvider({
       executor,
       repositories,
       profile,
+      entitlement,
       refreshProfile,
       saveProfile,
       skipOnboarding,
+      refreshEntitlement,
+      purchasePro,
+      restorePro,
+      setDevProOverride,
+      reloadDatabase,
     ]
   );
 

@@ -30,6 +30,7 @@ export interface FieldTextInputProps {
    * Disables OS keyboard predictive learning, spell-check, and autofill caching for sensitive PII / financial fields.
    */
   readonly sensitive?: boolean;
+  readonly secureTextEntry?: boolean;
   readonly returnKeyType?: ReturnKeyTypeOptions;
   readonly onBlur?: () => void;
   readonly containerStyle?: StyleProp<ViewStyle>;
@@ -51,6 +52,7 @@ export function FieldTextInput({
   autoCorrect = true,
   spellCheck = true,
   sensitive = false,
+  secureTextEntry = false,
   returnKeyType,
   onBlur,
   containerStyle,
@@ -86,8 +88,10 @@ export function FieldTextInput({
         autoCapitalize={autoCapitalize}
         autoCorrect={effectiveAutoCorrect}
         spellCheck={effectiveSpellCheck}
-        autoComplete={sensitive ? 'off' : undefined}
-        importantForAutofill={sensitive ? 'no' : 'auto'}
+        secureTextEntry={secureTextEntry}
+        textContentType={secureTextEntry || sensitive ? 'none' : undefined}
+        autoComplete={sensitive || secureTextEntry ? 'off' : undefined}
+        importantForAutofill={sensitive || secureTextEntry ? 'no' : 'auto'}
         returnKeyType={returnKeyType}
         onFocus={() => setFocused(true)}
         onBlur={() => {

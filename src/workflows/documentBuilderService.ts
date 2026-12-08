@@ -17,12 +17,17 @@ import {
   calculateDocumentTotals,
   calculatePaymentSummary,
   createSkippedBusinessProfile,
+  evaluateMonthlyInvoiceAllowance,
+  FREE_MONTHLY_ISSUED_INVOICE_LIMIT,
+  getCalendarMonthBounds,
   MAX_LENGTHS,
   parseQuickKitItems,
+  ProFeatureRequiredError,
   serializeQuickKitItems,
   sumActiveCreditsForInvoice,
   validateLineItemInput,
   validateVoidReason,
+  type EntitlementState,
   type LineItemFormInput,
   type QuickKitLineTemplate,
 } from '../domain';
@@ -370,6 +375,7 @@ export async function issueDocumentForJob(
     readonly signaturePath?: string | null;
     readonly nowIso: string;
     readonly generateId: () => string;
+    readonly entitlement?: EntitlementState;
   }
 ): Promise<{ readonly document: DocumentRecord; readonly profile: BusinessProfile }> {
   let issuedDoc: DocumentRecord | null = null;
@@ -381,6 +387,25 @@ export async function issueDocumentForJob(
     const job = await txRepos.jobs.getById(params.jobId);
     if (!job) {
       throw new Error(`Job not found: ${params.jobId}`);
+    }
+
+    if (params.docType === 'invoice' && params.entitlement) {
+      const bounds = getCalendarMonthBounds(params.nowIso);
+      const usedThisMonth = await txRepos.documents.countIssuedInvoicesInRange(
+        bounds.startIso,
+        bounds.endExclusiveIso
+      );
+      const allowance = evaluateMonthlyInvoiceAllowance({
+        entitlement: params.entitlement,
+        issuedInvoicesThisMonth: usedThisMonth,
+        nowIso: params.nowIso,
+      });
+      if (!allowance.allowed) {
+        throw new ProFeatureRequiredError(
+          'unlimited_invoices',
+          `Free tier includes up to ${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} issued invoices per calendar month (${allowance.usedCount}/${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} used in ${allowance.monthKey}). Unlock DocketPad Pro (one-time, no subscriptions) in Settings for unlimited invoices.`
+        );
+      }
     }
 
     const items = await txRepos.lineItems.listByJobId(params.jobId);
@@ -454,6 +479,7 @@ export async function convertQuoteToInvoice(
     readonly signaturePath?: string | null;
     readonly nowIso: string;
     readonly generateId: () => string;
+    readonly entitlement?: EntitlementState;
   }
 ): Promise<{ readonly invoice: DocumentRecord; readonly profile: BusinessProfile }> {
   let createdInvoice: DocumentRecord | null = null;
@@ -474,6 +500,25 @@ export async function convertQuoteToInvoice(
       throw new AuditTrailViolationError(
         'Cannot convert a voided quote into an invoice.'
       );
+    }
+
+    if (params.entitlement) {
+      const bounds = getCalendarMonthBounds(params.nowIso);
+      const usedThisMonth = await txRepos.documents.countIssuedInvoicesInRange(
+        bounds.startIso,
+        bounds.endExclusiveIso
+      );
+      const allowance = evaluateMonthlyInvoiceAllowance({
+        entitlement: params.entitlement,
+        issuedInvoicesThisMonth: usedThisMonth,
+        nowIso: params.nowIso,
+      });
+      if (!allowance.allowed) {
+        throw new ProFeatureRequiredError(
+          'unlimited_invoices',
+          `Free tier includes up to ${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} issued invoices per calendar month (${allowance.usedCount}/${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} used in ${allowance.monthKey}). Unlock DocketPad Pro (one-time, no subscriptions) in Settings for unlimited invoices.`
+        );
+      }
     }
 
     const existingDocs = await txRepos.documents.listByJobId(quote.job_id);

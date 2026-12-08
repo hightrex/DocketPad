@@ -22,6 +22,7 @@ import type {
 } from '../src/db';
 import {
   buildBasSummaryCsv,
+  canUseBasZipExport,
   createSkippedBusinessProfile,
   formatCentsToDollars,
   getCurrentAustralianQuarter,
@@ -39,7 +40,8 @@ import {
 
 export default function BasExportScreen(): React.JSX.Element {
   const router = useRouter();
-  const { isReady, repositories, profile } = useDocketPad();
+  const { isReady, repositories, profile, entitlement } = useDocketPad();
+  const basZipAllowed = canUseBasZipExport(entitlement);
 
   const quarterPresets = useMemo(() => listAustralianQuarterPresets(), []);
   const initialQuarter: BasQuarterOption = useMemo(
@@ -260,6 +262,10 @@ export default function BasExportScreen(): React.JSX.Element {
   ]);
 
   const handleExportAndShareBasZip = async () => {
+    if (!basZipAllowed) {
+      router.push('/settings');
+      return;
+    }
     if (!repositories || !activePeriod.selection || exporting) {
       return;
     }
@@ -479,12 +485,23 @@ export default function BasExportScreen(): React.JSX.Element {
         )}
 
         <View style={styles.bottomCta}>
+          {!basZipAllowed ? (
+            <View style={styles.proGateNote}>
+              <Text style={styles.proGateText}>
+                You can preview your live BAS GST totals free anytime. 1-Tap Quarterly BAS ZIP Export requires DocketPad Pro (one-time unlock, no subscriptions).
+              </Text>
+            </View>
+          ) : null}
           <FieldButton
-            label="📦 1-TAP EXPORT & SHARE BAS ZIP"
+            label={
+              basZipAllowed
+                ? '📦 1-TAP EXPORT & SHARE BAS ZIP'
+                : '🔒 UNLOCK PRO FOR 1-TAP BAS ZIP'
+            }
             variant="primary"
             size="radar"
             loading={exporting}
-            disabled={!activePeriod.selection || loading}
+            disabled={basZipAllowed && (!activePeriod.selection || loading)}
             onPress={handleExportAndShareBasZip}
           />
         </View>
@@ -688,5 +705,19 @@ const styles = StyleSheet.create({
     borderTopWidth: 1,
     borderTopColor: FIELD_COLORS.border,
     backgroundColor: FIELD_COLORS.bg,
+  },
+  proGateNote: {
+    backgroundColor: '#2A1803',
+    borderWidth: 1,
+    borderColor: FIELD_COLORS.amber,
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 10,
+  },
+  proGateText: {
+    color: FIELD_COLORS.text,
+    fontSize: 13,
+    fontWeight: '700',
+    lineHeight: 18,
   },
 });

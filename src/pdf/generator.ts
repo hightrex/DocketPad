@@ -104,6 +104,7 @@ export interface BuildAtoHtmlInput {
   readonly relatedDocNumber?: string | null;
   readonly creditedCents?: number;
   readonly generatedAtIso?: string;
+  readonly isPro?: boolean;
 }
 
 export interface GenerateDocumentPdfInput {
@@ -120,6 +121,7 @@ export interface GenerateDocumentPdfInput {
   readonly creditedCents?: number;
   readonly generatedAtIso?: string;
   readonly skipPreExportCachePurge?: boolean;
+  readonly isPro?: boolean;
 }
 
 export interface PdfGeneratorRuntime {
@@ -545,7 +547,8 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
     creditedCents,
   });
 
-  const safeLogoUri = assertSafeDataUri(input.logoDataUri);
+  const isPro = input.isPro !== false;
+  const safeLogoUri = isPro ? assertSafeDataUri(input.logoDataUri) : null;
   const safeSignatureUri = assertSafeDataUri(input.signatureDataUri);
   const safeSupervisorSignatureUri = assertSafeDataUri(
     input.supervisorSignatureDataUri
@@ -1515,7 +1518,11 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
     ${photoGridHtml}
 
     <footer class="footer-note">
-      Generated offline on device by DocketPad • ${escapeHtml(docNumber)}
+      ${
+        isPro
+          ? `Generated offline on device by DocketPad • ${escapeHtml(docNumber)}`
+          : `Generated offline on device with DocketPad (Free) • ${escapeHtml(docNumber)}`
+      }
     </footer>
 
     ${riggerTimesheetPageHtml}
@@ -1545,13 +1552,17 @@ export async function generateDocumentPdf(
   const resolvedTradeMeta =
     input.tradeMeta ?? parseJobTradeMeta(input.tradeMetaJson);
 
-  // 2. Load logo & PNG signatures strictly from app-private sandbox
-  const logoDataUri = await loadSandboxedImageDataUri(
-    input.profile.logo_path,
-    runtime.documentDirectory,
-    runtime.readFileAsBase64,
-    'image/png'
-  );
+  const isPro = input.isPro !== false;
+
+  // 2. Load logo (Pro only) & PNG signatures strictly from app-private sandbox
+  const logoDataUri = isPro
+    ? await loadSandboxedImageDataUri(
+        input.profile.logo_path,
+        runtime.documentDirectory,
+        runtime.readFileAsBase64,
+        'image/png'
+      )
+    : null;
   const effectiveSignaturePath =
     input.document.signature_path ??
     (input.document.doc_type === 'quote'
@@ -1595,6 +1606,7 @@ export async function generateDocumentPdf(
     relatedDocNumber: input.relatedDocNumber,
     creditedCents,
     generatedAtIso: input.generatedAtIso,
+    isPro,
   });
 
   const { totals } = resolveAuthoritativePdfTotals({

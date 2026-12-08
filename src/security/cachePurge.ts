@@ -17,6 +17,7 @@ import { SandboxViolationError } from '../media/photoSandbox';
 import { logger } from './logger';
 
 export const EXPORT_CACHE_SUBDIR = 'exports';
+export const BACKUP_STAGING_SUBDIR = 'backup_staging';
 export const BACKGROUND_SHARE_GRACE_MS = 60_000;
 
 export interface ExportCacheFileEntry {
@@ -140,11 +141,38 @@ export function buildExportPdfPath(
   return targetUri;
 }
 
+/**
+ * Resolves the dedicated `/exports/backup_staging/` staging directory inside `cacheDirectory`.
+ */
+export function getBackupStagingDir(cacheDirectory: string | null): string {
+  const exportsDir = getExportCacheDir(cacheDirectory);
+  const stagingDir = `${exportsDir}${BACKUP_STAGING_SUBDIR}/`;
+  assertPathInsideExportCache(stagingDir, cacheDirectory);
+  return stagingDir;
+}
+
+/**
+ * Builds the sanitized `.dpbak` export path strictly inside `<cacheDirectory>/exports/`.
+ */
+export function buildBackupExportPath(
+  cacheDirectory: string | null,
+  dateYmd: string
+): string {
+  const exportsDir = getExportCacheDir(cacheDirectory);
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(dateYmd)
+    ? dateYmd
+    : dateYmd.replace(/[^0-9-]/g, '').slice(0, 10) || 'backup';
+  const targetUri = `${exportsDir}DocketPad_Backup_${safeDate}.dpbak`;
+  assertPathInsideExportCache(targetUri, cacheDirectory);
+  return targetUri;
+}
+
 function isExportArtifactFile(name: string): boolean {
   const lower = name.toLowerCase();
   return (
     lower.endsWith('.pdf') ||
     lower.endsWith('.zip') ||
+    lower.endsWith('.dpbak') ||
     lower.endsWith('.csv') ||
     lower.endsWith('.tmp') ||
     lower.endsWith('.html') ||
@@ -152,8 +180,17 @@ function isExportArtifactFile(name: string): boolean {
   );
 }
 
+function isExportStagingDirectory(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower === BACKUP_STAGING_SUBDIR ||
+    lower.startsWith('backup_restore_') ||
+    lower.startsWith('backup_rollback_')
+  );
+}
+
 /**
- * Sweeps stale `.pdf` and temp export artifacts from `<cacheDirectory>/exports/`
+ * Sweeps stale `.pdf`, `.zip`, `.dpbak`, and temp staging artifacts from `<cacheDirectory>/exports/`
  * as well as orphaned `<cacheDirectory>/Print/` render files left behind by `expo-print`.
  */
 export async function purgeExportCache(
@@ -195,16 +232,31 @@ export async function purgeExportCache(
 
     const entries = await fs.listDirectoryFiles(dirUri);
     for (const entry of entries) {
-      if (entry.isDirectory || !isExportArtifactFile(entry.name)) {
-        skippedCount += 1;
-        continue;
-      }
-
       if (
         hasUnsafeBaseTokens(entry.uri) ||
         !entry.uri.startsWith(dirUri) ||
         hasUnsafeRelativeTokens(entry.uri.slice(dirUri.length))
       ) {
+        skippedCount += 1;
+        continue;
+      }
+
+      if (entry.isDirectory) {
+        if (!isExportStagingDirectory(entry.name)) {
+          skippedCount += 1;
+          continue;
+        }
+        // Staging folders are never shared externally; always sweep them immediately.
+        try {
+          await fs.deleteFileIdempotent(entry.uri);
+          sweptCount += 1;
+        } catch {
+          failedCount += 1;
+        }
+        continue;
+      }
+
+      if (!isExportArtifactFile(entry.name)) {
         skippedCount += 1;
         continue;
       }
