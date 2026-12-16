@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import type { TradePack } from '../db/types';
@@ -105,6 +105,56 @@ export function TradePackWorkspaceCard({
   );
   const [riggerErrors, setRiggerErrors] = useState<Record<string, string>>({});
   const [busyRiggerApply, setBusyRiggerApply] = useState(false);
+
+  const parseSafeQty = (raw: string): number => {
+    const trimmed = raw.trim();
+    if (!/^\d{1,4}(?:\.\d{1,4})?$/.test(trimmed)) {
+      return 0;
+    }
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+
+  useEffect(() => {
+    const shift = riggerMeta.shift;
+    setBaseRateInput((prev) =>
+      (parseDollarsToCents(prev) ?? 0) === shift.base_rate_cents
+        ? prev
+        : centsToInputDollars(shift.base_rate_cents)
+    );
+    setOrdinaryQtyInput((prev) =>
+      parseSafeQty(prev) === shift.ordinary_qty
+        ? prev
+        : shift.ordinary_qty > 0
+          ? String(shift.ordinary_qty)
+          : ''
+    );
+    setOt15QtyInput((prev) =>
+      parseSafeQty(prev) === shift.overtime_1_5x_qty
+        ? prev
+        : shift.overtime_1_5x_qty > 0
+          ? String(shift.overtime_1_5x_qty)
+          : ''
+    );
+    setOt2QtyInput((prev) =>
+      parseSafeQty(prev) === shift.overtime_2x_qty
+        ? prev
+        : shift.overtime_2x_qty > 0
+          ? String(shift.overtime_2x_qty)
+          : ''
+    );
+    setAllowancesInput((prev) =>
+      (parseDollarsToCents(prev) ?? 0) === shift.allowances_cents
+        ? prev
+        : centsToInputDollars(shift.allowances_cents)
+    );
+  }, [
+    riggerMeta.shift.base_rate_cents,
+    riggerMeta.shift.ordinary_qty,
+    riggerMeta.shift.overtime_1_5x_qty,
+    riggerMeta.shift.overtime_2x_qty,
+    riggerMeta.shift.allowances_cents,
+  ]);
 
   if (tradePack === 'general') {
     return null;
@@ -510,17 +560,11 @@ export function TradePackWorkspaceCard({
     });
   };
 
-  const parseSafeQty = (raw: string): number => {
-    const trimmed = raw.trim();
-    if (!/^\d{1,4}(?:\.\d{1,2})?$/.test(trimmed)) {
-      return 0;
-    }
-    const n = Number(trimmed);
-    return Number.isFinite(n) && n >= 0 ? n : 0;
-  };
-
   const shiftBreakdown = calculateRiggerShiftBreakdown(riggerMeta.shift);
   const unitWord = riggerMeta.shift.rate_mode === 'day' ? 'Days' : 'Hours';
+  const hasRiggerInputError = Object.values(riggerErrors).some(
+    (msg) => msg.length > 0
+  );
 
   const handleApplyShiftToBillable = async () => {
     const candidates = buildRiggerShiftLineCandidates(
@@ -640,7 +684,7 @@ export function TradePackWorkspaceCard({
                 updateShift({ ordinary_qty: 0 });
                 return;
               }
-              if (!/^\d{1,4}(?:\.\d{1,2})?$/.test(trimmed)) {
+              if (!/^\d{1,4}(?:\.\d{1,4})?$/.test(trimmed)) {
                 setRiggerErrors((e) => ({
                   ...e,
                   ordQty: 'Enter a valid number (e.g. 8 or 7.5).',
@@ -650,7 +694,7 @@ export function TradePackWorkspaceCard({
                 updateShift({ ordinary_qty: parseSafeQty(v) });
               }
             }}
-            maxLength={8}
+            maxLength={10}
             placeholder={riggerMeta.shift.rate_mode === 'day' ? '1' : '8'}
             keyboardType="decimal-pad"
             error={riggerErrors.ordQty || undefined}
@@ -664,11 +708,26 @@ export function TradePackWorkspaceCard({
             value={ot15QtyInput}
             onChangeText={(v) => {
               setOt15QtyInput(v);
-              updateShift({ overtime_1_5x_qty: parseSafeQty(v) });
+              const trimmed = v.trim();
+              if (trimmed.length === 0) {
+                setRiggerErrors((e) => ({ ...e, ot15Qty: '' }));
+                updateShift({ overtime_1_5x_qty: 0 });
+                return;
+              }
+              if (!/^\d{1,4}(?:\.\d{1,4})?$/.test(trimmed)) {
+                setRiggerErrors((e) => ({
+                  ...e,
+                  ot15Qty: 'Enter a valid number (e.g. 2 or 1.5).',
+                }));
+              } else {
+                setRiggerErrors((e) => ({ ...e, ot15Qty: '' }));
+                updateShift({ overtime_1_5x_qty: parseSafeQty(v) });
+              }
             }}
-            maxLength={8}
+            maxLength={10}
             placeholder="2"
             keyboardType="decimal-pad"
+            error={riggerErrors.ot15Qty || undefined}
             helperText={`Rate: ${formatCentsToDollars(shiftBreakdown.overtime_1_5x_unit_cents)}`}
             containerStyle={styles.half}
           />
@@ -677,11 +736,26 @@ export function TradePackWorkspaceCard({
             value={ot2QtyInput}
             onChangeText={(v) => {
               setOt2QtyInput(v);
-              updateShift({ overtime_2x_qty: parseSafeQty(v) });
+              const trimmed = v.trim();
+              if (trimmed.length === 0) {
+                setRiggerErrors((e) => ({ ...e, ot2Qty: '' }));
+                updateShift({ overtime_2x_qty: 0 });
+                return;
+              }
+              if (!/^\d{1,4}(?:\.\d{1,4})?$/.test(trimmed)) {
+                setRiggerErrors((e) => ({
+                  ...e,
+                  ot2Qty: 'Enter a valid number (e.g. 1 or 0.5).',
+                }));
+              } else {
+                setRiggerErrors((e) => ({ ...e, ot2Qty: '' }));
+                updateShift({ overtime_2x_qty: parseSafeQty(v) });
+              }
             }}
-            maxLength={8}
+            maxLength={10}
             placeholder="0"
             keyboardType="decimal-pad"
+            error={riggerErrors.ot2Qty || undefined}
             helperText={`Rate: ${formatCentsToDollars(shiftBreakdown.overtime_2x_unit_cents)}`}
             containerStyle={styles.half}
           />
@@ -738,7 +812,7 @@ export function TradePackWorkspaceCard({
           label="+ ADD SHIFT & ALLOWANCES TO BILLABLE ITEMS"
           variant="primary"
           loading={busyRiggerApply}
-          disabled={shiftBreakdown.shift_total_cents <= 0}
+          disabled={hasRiggerInputError || shiftBreakdown.shift_total_cents <= 0}
           onPress={handleApplyShiftToBillable}
         />
       </View>

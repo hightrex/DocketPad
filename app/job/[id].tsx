@@ -42,11 +42,15 @@ import {
   parseJobTradeMeta,
   serializeJobTradeMeta,
   sumActiveCreditsForInvoice,
+  validateJobNotes,
   type JobTradeMeta,
   type RiggerShiftLineCandidate,
 } from '../../src/domain';
 import type { SignatureKioskPurpose } from '../../src/media/signatureSandbox';
-import { assertSafeMediaFileDeletionPath } from '../../src/media/photoSandbox';
+import {
+  assertSafeMediaFileDeletionPath,
+  resolveSandboxedMediaPath,
+} from '../../src/media/photoSandbox';
 import {
   expoPhotoSandboxRuntime,
   pickOrCaptureImage,
@@ -126,6 +130,15 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   const latestTradeMetaRef = useRef<JobTradeMeta>({});
   const hasLoadedOnceRef = useRef(false);
 
+  useEffect(() => {
+    if (initialRouteId !== null && initialRouteId !== activeJobIdRef.current) {
+      activeJobIdRef.current = initialRouteId;
+      notesDirtyRef.current = false;
+      tradeMetaDirtyRef.current = false;
+      hasLoadedOnceRef.current = false;
+    }
+  }, [initialRouteId]);
+
   // Disable navigation swipe-back gestures & hardware back while in Signature Kiosk Mode
   useEffect(() => {
     const kioskActive = kioskPurpose !== null;
@@ -187,6 +200,9 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         setSelectedClient(jobClient);
         setPhotos(jobPhotos);
         setLineItems(jobItems);
+        if (!hasLoadedOnceRef.current && jobItems.length > 0 && jobItems[0]) {
+          setReceiptIsTaxInclusive(jobItems[0].is_tax_inclusive);
+        }
       } else if (!hasLoadedOnceRef.current && allClients.length === 0) {
         setClientMode('create');
       }
@@ -223,9 +239,12 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       ) {
         notesDirtyRef.current = false;
         tradeMetaDirtyRef.current = false;
+        const notesCheck = validateJobNotes(latestNotesRef.current);
         repositories.jobs
           .update(activeJobIdRef.current, {
-            notes: latestNotesRef.current,
+            notes: notesCheck.ok
+              ? notesCheck.value
+              : latestNotesRef.current.slice(0, MAX_LENGTHS.JOB_NOTES),
             trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
             updated_at: new Date().toISOString(),
           })
@@ -491,10 +510,15 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       if (!repositories || activeJobIdRef.current === null) {
         return;
       }
+      const notesCheck = validateJobNotes(textToSave);
+      if (!notesCheck.ok) {
+        setBannerError(notesCheck.errors.notes ?? 'Invalid job notes.');
+        return;
+      }
       try {
         notesDirtyRef.current = false;
         await repositories.jobs.update(activeJobIdRef.current, {
-          notes: textToSave,
+          notes: notesCheck.value,
           updated_at: new Date().toISOString(),
         });
       } catch (err) {
@@ -593,10 +617,15 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
 
   const handleStatusChange = async (nextStatus: JobStatus) => {
     if (
-      nextStatus === 'paid' &&
-      repositories &&
-      activeJobIdRef.current !== null
+      (nextStatus === 'invoiced' || nextStatus === 'paid') &&
+      repositories
     ) {
+      if (activeJobIdRef.current === null) {
+        setBannerError(
+          `Issue an invoice in Quote / Invoice Builder before marking this job ${nextStatus.toUpperCase()}.`
+        );
+        return;
+      }
       try {
         const docs = await repositories.documents.listByJobId(
           activeJobIdRef.current
@@ -604,28 +633,30 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         const hasNonVoidInvoice = docs.some(
           (d) => d.doc_type === 'invoice' && d.status !== 'void'
         );
-        if (!hasNonVoidInvoice && lineItems.length > 0) {
+        if (!hasNonVoidInvoice && (nextStatus === 'invoiced' || lineItems.length > 0)) {
           setBannerError(
-            'Issue an invoice in Quote / Invoice Builder before marking this job PAID (required for BAS & revenue tracking).'
+            `Issue an invoice in Quote / Invoice Builder before marking this job ${nextStatus.toUpperCase()} (required for BAS & revenue tracking).`
           );
           return;
         }
-        const hasUnpaidInvoice = docs.some((d) => {
-          if (
-            d.doc_type !== 'invoice' ||
-            d.status === 'void' ||
-            d.status === 'paid'
-          ) {
-            return false;
+        if (nextStatus === 'paid') {
+          const hasUnpaidInvoice = docs.some((d) => {
+            if (
+              d.doc_type !== 'invoice' ||
+              d.status === 'void' ||
+              d.status === 'paid'
+            ) {
+              return false;
+            }
+            const credited = sumActiveCreditsForInvoice(docs, d.id);
+            return d.total_cents - d.amount_paid_cents - credited > 0;
+          });
+          if (hasUnpaidInvoice) {
+            setBannerError(
+              'This job has an unpaid invoice. Open Quote / Invoice Builder to record payment.'
+            );
+            return;
           }
-          const credited = sumActiveCreditsForInvoice(docs, d.id);
-          return d.total_cents - d.amount_paid_cents - credited > 0;
-        });
-        if (hasUnpaidInvoice) {
-          setBannerError(
-            'This job has an unpaid invoice. Open Quote / Invoice Builder to record payment.'
-          );
-          return;
         }
       } catch (err) {
         setBannerError(
@@ -988,11 +1019,18 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       });
       if (oldSigPath && oldSigPath !== payload.signaturePath) {
         try {
-          assertSafeMediaFileDeletionPath(
-            oldSigPath,
-            expoPhotoSandboxRuntime.documentDirectory
-          );
-          await expoPhotoSandboxRuntime.deleteFileIdempotent(oldSigPath);
+          const resolvedOldSig =
+            resolveSandboxedMediaPath(
+              oldSigPath,
+              expoPhotoSandboxRuntime.documentDirectory
+            ) ?? oldSigPath;
+          if (resolvedOldSig !== payload.signaturePath) {
+            assertSafeMediaFileDeletionPath(
+              resolvedOldSig,
+              expoPhotoSandboxRuntime.documentDirectory
+            );
+            await expoPhotoSandboxRuntime.deleteFileIdempotent(resolvedOldSig);
+          }
         } catch {
           // Ignore non-sandbox legacy path.
         }
@@ -1027,19 +1065,33 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         signature_path: payload.signaturePath,
       });
     }
+    const resolvedOldQuoteSig = oldQuoteSigPath
+      ? (resolveSandboxedMediaPath(
+          oldQuoteSigPath,
+          expoPhotoSandboxRuntime.documentDirectory
+        ) ?? oldQuoteSigPath)
+      : null;
     if (
-      oldQuoteSigPath &&
-      oldQuoteSigPath !== payload.signaturePath &&
-      !docs.some(
-        (d) => d.id !== activeQuote?.id && d.signature_path === oldQuoteSigPath
-      )
+      resolvedOldQuoteSig &&
+      resolvedOldQuoteSig !== payload.signaturePath &&
+      !docs.some((d) => {
+        if (d.id === activeQuote?.id || !d.signature_path) {
+          return false;
+        }
+        const resolvedDocSig =
+          resolveSandboxedMediaPath(
+            d.signature_path,
+            expoPhotoSandboxRuntime.documentDirectory
+          ) ?? d.signature_path;
+        return resolvedDocSig === resolvedOldQuoteSig;
+      })
     ) {
       try {
         assertSafeMediaFileDeletionPath(
-          oldQuoteSigPath,
+          resolvedOldQuoteSig,
           expoPhotoSandboxRuntime.documentDirectory
         );
-        await expoPhotoSandboxRuntime.deleteFileIdempotent(oldQuoteSigPath);
+        await expoPhotoSandboxRuntime.deleteFileIdempotent(resolvedOldQuoteSig);
       } catch {
         // Ignore non-sandbox legacy path.
       }
@@ -1062,11 +1114,16 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       }
       const jobId = await ensureActiveJobId();
       if (notesDirtyRef.current || tradeMetaDirtyRef.current) {
+        const notesCheck = validateJobNotes(latestNotesRef.current);
+        if (!notesCheck.ok) {
+          setBannerError(notesCheck.errors.notes ?? 'Invalid job notes.');
+          return;
+        }
         notesDirtyRef.current = false;
         tradeMetaDirtyRef.current = false;
         await repositories.jobs.update(jobId, {
           status: jobStatus,
-          notes: latestNotesRef.current,
+          notes: notesCheck.value,
           trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
           updated_at: new Date().toISOString(),
         });
@@ -1106,11 +1163,16 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         clearTimeout(tradeMetaSaveTimerRef.current);
       }
       const jobId = await ensureActiveJobId();
+      const notesCheck = validateJobNotes(latestNotesRef.current);
+      if (!notesCheck.ok) {
+        setBannerError(notesCheck.errors.notes ?? 'Invalid job notes.');
+        return;
+      }
       notesDirtyRef.current = false;
       tradeMetaDirtyRef.current = false;
       await repositories.jobs.update(jobId, {
         status: jobStatus,
-        notes: latestNotesRef.current,
+        notes: notesCheck.value,
         trade_meta_json: serializeJobTradeMeta(latestTradeMetaRef.current),
         updated_at: new Date().toISOString(),
       });
@@ -1420,10 +1482,16 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
               />
             </View>
 
-            {jobProofPhotos.map((photo) => (
+            {jobProofPhotos.map((photo) => {
+              const resolvedProofUri =
+                resolveSandboxedMediaPath(
+                  photo.file_path,
+                  expoPhotoSandboxRuntime.documentDirectory
+                ) ?? photo.file_path;
+              return (
               <View key={photo.id} style={styles.photoCard}>
                 <Image
-                  source={{ uri: photo.file_path }}
+                  source={{ uri: resolvedProofUri }}
                   style={styles.photoPreview}
                   resizeMode="cover"
                 />
@@ -1450,7 +1518,8 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
                   noLabel="NO"
                 />
               </View>
-            ))}
+              );
+            })}
           </View>
 
           {/* SECTION 4: PARTS RECEIPT TO INVOICE */}
@@ -1477,10 +1546,16 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
               />
             </View>
 
-            {receiptPhotos.map((receipt) => (
+            {receiptPhotos.map((receipt) => {
+              const resolvedReceiptUri =
+                resolveSandboxedMediaPath(
+                  receipt.file_path,
+                  expoPhotoSandboxRuntime.documentDirectory
+                ) ?? receipt.file_path;
+              return (
               <View key={receipt.id} style={styles.receiptRow}>
                 <Image
-                  source={{ uri: receipt.file_path }}
+                  source={{ uri: resolvedReceiptUri }}
                   style={styles.receiptThumb}
                   resizeMode="cover"
                 />
@@ -1499,7 +1574,8 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
                   style={styles.receiptDelBtn}
                 />
               </View>
-            ))}
+              );
+            })}
 
             <FieldTextInput
               label="Part / Material Description"
@@ -1657,7 +1733,14 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
 
       <PhotoMarkupModal
         visible={markupTargetPhoto !== null}
-        imageUri={markupTargetPhoto?.file_path ?? null}
+        imageUri={
+          markupTargetPhoto
+            ? (resolveSandboxedMediaPath(
+                markupTargetPhoto.file_path,
+                expoPhotoSandboxRuntime.documentDirectory
+              ) ?? markupTargetPhoto.file_path)
+            : null
+        }
         onCancel={() => setMarkupTargetPhoto(null)}
         onSaveFlattenedUri={handleSaveMarkup}
       />

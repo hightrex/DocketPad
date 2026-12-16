@@ -57,7 +57,10 @@ import {
   type JobTradeMeta,
 } from '../../src/domain';
 import type { SignatureKioskPurpose } from '../../src/media/signatureSandbox';
-import { assertSafeMediaFileDeletionPath } from '../../src/media/photoSandbox';
+import {
+  assertSafeMediaFileDeletionPath,
+  resolveSandboxedMediaPath,
+} from '../../src/media/photoSandbox';
 import { expoPhotoSandboxRuntime } from '../../src/media/expoPhotoSandbox';
 import {
   expoPdfGeneratorRuntime,
@@ -266,13 +269,6 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
     [documents]
   );
 
-  const activeInvoice = useMemo(
-    () =>
-      documents.find((d) => d.doc_type === 'invoice' && d.status !== 'void') ??
-      null,
-    [documents]
-  );
-
   const activeUnpaidInvoice = useMemo(
     () =>
       documents.find((d) => {
@@ -280,7 +276,10 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
           return false;
         }
         const credited = sumActiveCreditsForInvoice(documents, d.id);
-        return d.total_cents - d.amount_paid_cents - credited > 0;
+        return (
+          (d.total_cents === 0 && d.status === 'sent') ||
+          d.total_cents - d.amount_paid_cents - credited > 0
+        );
       }) ?? null,
     [documents]
   );
@@ -613,10 +612,7 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
       const result = await issueDocumentForJob(executor, repositories, {
         jobId: job.id,
         docType,
-        signaturePath:
-          docType === 'quote'
-            ? parsedTradeMeta.quote_approval?.signature_path ?? null
-            : null,
+        signaturePath: parsedTradeMeta.quote_approval?.signature_path ?? null,
         nowIso: new Date().toISOString(),
         generateId: () => Crypto.randomUUID(),
       });
@@ -877,11 +873,18 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
       });
       if (oldSigPath && oldSigPath !== payload.signaturePath) {
         try {
-          assertSafeMediaFileDeletionPath(
-            oldSigPath,
-            expoPhotoSandboxRuntime.documentDirectory
-          );
-          await expoPhotoSandboxRuntime.deleteFileIdempotent(oldSigPath);
+          const resolvedOldSig =
+            resolveSandboxedMediaPath(
+              oldSigPath,
+              expoPhotoSandboxRuntime.documentDirectory
+            ) ?? oldSigPath;
+          if (resolvedOldSig !== payload.signaturePath) {
+            assertSafeMediaFileDeletionPath(
+              resolvedOldSig,
+              expoPhotoSandboxRuntime.documentDirectory
+            );
+            await expoPhotoSandboxRuntime.deleteFileIdempotent(resolvedOldSig);
+          }
         } catch {
           // Ignore non-sandbox legacy path.
         }
@@ -916,19 +919,33 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
         signature_path: payload.signaturePath,
       });
     }
+    const resolvedOldQuoteSig = oldQuoteSigPath
+      ? (resolveSandboxedMediaPath(
+          oldQuoteSigPath,
+          expoPhotoSandboxRuntime.documentDirectory
+        ) ?? oldQuoteSigPath)
+      : null;
     if (
-      oldQuoteSigPath &&
-      oldQuoteSigPath !== payload.signaturePath &&
-      !documents.some(
-        (d) => d.id !== targetDoc?.id && d.signature_path === oldQuoteSigPath
-      )
+      resolvedOldQuoteSig &&
+      resolvedOldQuoteSig !== payload.signaturePath &&
+      !documents.some((d) => {
+        if (d.id === targetDoc?.id || !d.signature_path) {
+          return false;
+        }
+        const resolvedDocSig =
+          resolveSandboxedMediaPath(
+            d.signature_path,
+            expoPhotoSandboxRuntime.documentDirectory
+          ) ?? d.signature_path;
+        return resolvedDocSig === resolvedOldQuoteSig;
+      })
     ) {
       try {
         assertSafeMediaFileDeletionPath(
-          oldQuoteSigPath,
+          resolvedOldQuoteSig,
           expoPhotoSandboxRuntime.documentDirectory
         );
-        await expoPhotoSandboxRuntime.deleteFileIdempotent(oldQuoteSigPath);
+        await expoPhotoSandboxRuntime.deleteFileIdempotent(resolvedOldQuoteSig);
       } catch {
         // Ignore non-sandbox legacy path.
       }
@@ -1130,6 +1147,17 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
               />
             </View>
 
+            {activeUnpaidInvoice ? (
+              <View style={styles.atoWarningBanner}>
+                <Text style={styles.atoWarningTitle}>
+                  ACTIVE INVOICE ({activeUnpaidInvoice.doc_number}) IS FROZEN
+                </Text>
+                <Text style={styles.atoWarningBody}>
+                  For ATO compliance, issued invoice totals and PDF line items are locked. Line item edits below will only apply to new documents or after voiding/crediting {activeUnpaidInvoice.doc_number}.
+                </Text>
+              </View>
+            ) : null}
+
             {lineItems.length === 0 ? (
               <Text style={styles.helperNote}>
                 No line items yet. Add Labour, Parts, Callout, or Allowance below, or tap + QUICK KIT.
@@ -1326,20 +1354,22 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
                 disabled={
                   lineItems.length === 0 ||
                   activeQuote !== null ||
-                  activeInvoice !== null
+                  activeUnpaidInvoice !== null
                 }
                 onPress={() => handleIssueDocument('quote')}
                 style={styles.flex}
               />
               <FieldButton
                 label={
-                  activeInvoice
-                    ? `ACTIVE: ${activeInvoice.doc_number}`
+                  activeUnpaidInvoice
+                    ? `ACTIVE: ${activeUnpaidInvoice.doc_number}`
                     : 'ISSUE INVOICE'
                 }
                 variant={canConvertQuote ? 'outline' : 'primary'}
                 loading={busyAction === 'issue-invoice'}
-                disabled={lineItems.length === 0 || activeInvoice !== null}
+                disabled={
+                  lineItems.length === 0 || activeUnpaidInvoice !== null
+                }
                 onPress={() => handleIssueDocument('invoice')}
                 style={styles.flex}
               />
@@ -1349,7 +1379,11 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
               <FieldButton
                 label="✍️ APPROVE QUOTE ON-GLASS (LOCKED KIOSK)"
                 variant="outline"
-                disabled={lineItems.length === 0 && !selectedDoc}
+                disabled={
+                  (lineItems.length === 0 && !selectedDoc) ||
+                  selectedDoc?.doc_type === 'invoice' ||
+                  activeUnpaidInvoice !== null
+                }
                 onPress={() => setKioskPurpose('approve_quote')}
               />
               {profile?.trade_pack === 'rigger' ? (
@@ -1502,14 +1536,13 @@ export default function QuoteInvoiceBuilderScreen(): React.JSX.Element {
               </View>
 
               {/* Audit-Safe Void / Credit Note (never silently delete issued invoices) */}
-              {selectedDoc.status !== 'void' &&
-              selectedDoc.doc_type !== 'credit_note' ? (
+              {selectedDoc.status !== 'void' ? (
                 <View style={styles.auditBox}>
                   <Text style={styles.subHeading}>
                     ATO AUDIT-SAFE VOID / CREDIT NOTE
                   </Text>
                   <Text style={styles.helperNote}>
-                    Issued tax invoices are locked in the audit trail and can never be silently deleted. Void or issue a linked Credit Note instead.
+                    Issued tax documents are locked in the audit trail and can never be silently deleted. Void or issue a linked Credit Note instead.
                   </Text>
                   <View style={styles.modeRow}>
                     <FieldButton

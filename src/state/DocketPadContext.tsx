@@ -75,9 +75,9 @@ export function DocketPadProvider({
             await FileSystem.makeDirectoryAsync(jobsDir, {
               intermediates: true,
             });
-            // Valid minimal EXIF-free 1x1 JPEG for dev verification
+            // Valid minimal EXIF-free 1x1 JPEG (with 0xFFD9 EOI) for dev verification
             const minimalJpegBase64 =
-              '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+              '/9j/2wBDABAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAAPwB//9k=';
             const seedReceiptUri = `${receiptsDir}seed_bayside_receipt.jpg`;
             const seedProofUri = `${jobsDir}seed_bayside_proof.jpg`;
             await FileSystem.writeAsStringAsync(

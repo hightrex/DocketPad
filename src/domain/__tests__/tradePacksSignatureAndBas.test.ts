@@ -1323,6 +1323,188 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
       expect(csv.totalGstPaidCents).toBe(2000);
       expect(csv.totalGrossCents).toBe(110000);
       expect(csv.totalGstCollectedCents).toBe(10000);
+
+      // Rotated iOS container UUID receipt path resolves cleanly in buildBasExportZip,
+      // while traversal before /docketpad_media/ is still rejected, and orphaned docketpad_bas_stage_* dirs are swept
+      const toFs = (u: string) =>
+        u.startsWith('file://') ? u.slice('file://'.length) : u;
+      const rotatedReceiptFile = path.join(
+        toFs(docDirUri),
+        'docketpad_media',
+        'receipts',
+        'rec_after_ios_update.jpg'
+      );
+      fs.writeFileSync(
+        rotatedReceiptFile,
+        Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+      );
+
+      const exportFs = createRealExportCacheFs(cacheDirUri);
+      const crashedBasStageDir = path.join(
+        toFs(getExportCacheDir(cacheDirUri)),
+        'docketpad_bas_stage_crashed99',
+        'Receipts'
+      );
+      fs.mkdirSync(crashedBasStageDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(crashedBasStageDir, 'leaked_receipt.jpg'),
+        Buffer.from([0xff, 0xd8, 0xff, 0xd9])
+      );
+
+      const crashSweep = await purgeExportCache(exportFs, {
+        minAgeMs: 0,
+        respectActiveShareGrace: false,
+      });
+      expect(crashSweep.sweptCount).toBe(1);
+      expect(
+        fs.existsSync(
+          path.join(
+            toFs(getExportCacheDir(cacheDirUri)),
+            'docketpad_bas_stage_crashed99'
+          )
+        )
+      ).toBe(false);
+
+      const pdfRuntime: PdfGeneratorRuntime = {
+        documentDirectory: docDirUri,
+        exportCacheFs: exportFs,
+        generateToken: () => 'basrot01',
+        async readFileAsBase64(uri: string) {
+          return fs.readFileSync(toFs(uri)).toString('base64');
+        },
+        async printHtmlToPdfFile(html: string) {
+          const tmpPdf = path.join(tempRoot, 'print_rot.pdf');
+          fs.writeFileSync(tmpPdf, `%PDF-1.4\n${html}\n%%EOF`);
+          return { uri: `file://${tmpPdf}` };
+        },
+        async moveFile(fromUri: string, toUri: string) {
+          fs.renameSync(toFs(fromUri), toFs(toUri));
+        },
+        async deleteFileIdempotent(uri: string) {
+          if (fs.existsSync(toFs(uri))) {
+            fs.rmSync(toFs(uri), { recursive: true, force: true });
+          }
+        },
+      };
+      const basRuntime: BasZipExportRuntime = {
+        pdfRuntime,
+        async ensureDirectoryExists(dirUri: string) {
+          fs.mkdirSync(toFs(dirUri), { recursive: true });
+        },
+        async writeUtf8File(fileUri: string, content: string) {
+          fs.writeFileSync(toFs(fileUri), content, 'utf8');
+        },
+        async copyFile(fromUri: string, toUri: string) {
+          fs.copyFileSync(toFs(fromUri), toFs(toUri));
+        },
+        async moveFile(fromUri: string, toUri: string) {
+          fs.renameSync(toFs(fromUri), toFs(toUri));
+        },
+        async deleteEntryIdempotent(uri: string) {
+          if (fs.existsSync(toFs(uri))) {
+            fs.rmSync(toFs(uri), { recursive: true, force: true });
+          }
+        },
+        async zipDirectory(sourceDirUri: string, targetZipUri: string) {
+          execFileSync('python3', [
+            '-c',
+            `import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, dirs, files in os.walk(src):
+        for f in files:
+            full = os.path.join(root, f)
+            zf.write(full, os.path.relpath(full, src))
+`,
+            toFs(sourceDirUri),
+            toFs(targetZipUri),
+          ]);
+        },
+      };
+
+      const rotatedZip = await buildBasExportZip(
+        {
+          period: {
+            periodLabel: q2.label,
+            startDate: q2.startDate,
+            endDate: q2.endDate,
+          },
+          profile: makeProfile({ gst_registered: true }),
+          clients: [client],
+          jobs: [jobExp],
+          lineItemsByJobId: { [jobExp.id]: expItems },
+          documentsByJobId: { [jobExp.id]: [expInv] },
+          photosByJobId: {
+            [jobExp.id]: [
+              {
+                id: 'rec-rotated',
+                job_id: jobExp.id,
+                file_path:
+                  'file:///var/mobile/Containers/Data/Application/OLD-UUID-1234/Documents/docketpad_media/receipts/rec_after_ios_update.jpg',
+                type: 'receipt',
+                include_on_pdf: false,
+                caption: null,
+                created_at: '2026-10-12T01:00:00.000Z',
+              },
+            ],
+          },
+        },
+        basRuntime
+      );
+      expect(rotatedZip.receiptPhotoCount).toBe(1);
+
+      // Traversal path containing /docketpad_media/ must still be rejected
+      await expect(
+        buildBasExportZip(
+          {
+            period: {
+              periodLabel: q2.label,
+              startDate: q2.startDate,
+              endDate: q2.endDate,
+            },
+            profile: makeProfile({ gst_registered: true }),
+            clients: [client],
+            jobs: [jobExp],
+            lineItemsByJobId: { [jobExp.id]: expItems },
+            documentsByJobId: { [jobExp.id]: [expInv] },
+            photosByJobId: {
+              [jobExp.id]: [
+                {
+                  id: 'rec-traversal',
+                  job_id: jobExp.id,
+                  file_path:
+                    'file:///var/tmp/../docketpad_media/receipts/rec_after_ios_update.jpg',
+                  type: 'receipt',
+                  include_on_pdf: false,
+                  caption: null,
+                  created_at: '2026-10-12T01:00:00.000Z',
+                },
+              ],
+            },
+          },
+          basRuntime
+        )
+      ).rejects.toThrow(SandboxViolationError);
+
+      // Bug 13: Credit notes linked to voided invoices are excluded from both BAS_Summary.csv and /Invoices/ PDFs
+      const voidParentZip = await buildBasExportZip(
+        {
+          period: {
+            periodLabel: q2.label,
+            startDate: q2.startDate,
+            endDate: q2.endDate,
+          },
+          profile: makeProfile({ gst_registered: true }),
+          clients: [client],
+          jobs: [jobExp],
+          lineItemsByJobId: { [jobExp.id]: expItems },
+          documentsByJobId: { [jobExp.id]: [voidInv, orphanedCn] },
+          photosByJobId: {},
+        },
+        basRuntime
+      );
+      expect(voidParentZip.summary.totalGrossCents).toBe(0);
+      expect(voidParentZip.invoicePdfCount).toBe(0);
     });
   });
 });

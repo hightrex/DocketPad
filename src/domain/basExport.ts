@@ -19,7 +19,10 @@ import type {
   Photo,
 } from '../db/types';
 import type { DocketPadRepositories } from '../db/repositories';
-import { assertPathInsideSandbox } from '../media/photoSandbox';
+import {
+  assertPathInsideSandbox,
+  resolveSandboxedMediaPath,
+} from '../media/photoSandbox';
 import {
   generateDocumentPdf,
   type PdfGeneratorRuntime,
@@ -28,6 +31,8 @@ import {
   assertPathInsideExportCache,
   getExportCacheDir,
   purgeExportCache,
+  registerActiveExportStagingDir,
+  unregisterActiveExportStagingDir,
 } from '../security/cachePurge';
 import { sumActiveCreditsForInvoice } from './radar';
 import { calculateLineItem } from './tax';
@@ -792,7 +797,8 @@ export async function buildBasExportZip(
       .slice(0, 16) || 'bas';
   const safePeriodTag = sanitizeFilename(input.period.periodLabel, 'Period');
 
-  const stagingDirUri = `${exportsDir}docketpad_bas_stage_${token}/`;
+  const stagingDirName = `docketpad_bas_stage_${token}`;
+  const stagingDirUri = `${exportsDir}${stagingDirName}/`;
   assertPathInsideExportCache(stagingDirUri, cacheDir);
 
   const invoicesDirUri = `${stagingDirUri}Invoices/`;
@@ -809,6 +815,7 @@ export async function buildBasExportZip(
     clientById.set(c.id, c);
   }
 
+  registerActiveExportStagingDir(stagingDirName);
   try {
     await runtime.ensureDirectoryExists(stagingDirUri);
     await runtime.ensureDirectoryExists(invoicesDirUri);
@@ -821,6 +828,16 @@ export async function buildBasExportZip(
     await runtime.writeUtf8File(csvUri, summary.csvContent);
 
     // 3. Render issued Invoice PDFs into /Invoices/INV-[Num]_[SafeClientName]_[Date].pdf
+    const voidedInvoiceIds = new Set<string>();
+    for (const job of input.jobs) {
+      const docs = input.documentsByJobId[job.id] ?? [];
+      for (const d of docs) {
+        if (d.doc_type === 'invoice' && d.status === 'void') {
+          voidedInvoiceIds.add(d.id);
+        }
+      }
+    }
+
     const usedInvoiceNames = new Set<string>();
     const invoicedJobIdsInPeriod = new Set<string>();
     let invoicePdfCount = 0;
@@ -836,7 +853,10 @@ export async function buildBasExportZip(
           (doc.doc_type !== 'invoice' && doc.doc_type !== 'credit_note') ||
           doc.status === 'draft' ||
           doc.status === 'void' ||
-          !isIsoWithinBounds(doc.issued_at, startMs, endMs)
+          !isIsoWithinBounds(doc.issued_at, startMs, endMs) ||
+          (doc.doc_type === 'credit_note' &&
+            doc.related_document_id &&
+            voidedInvoiceIds.has(doc.related_document_id))
         ) {
           continue;
         }
@@ -910,9 +930,15 @@ export async function buildBasExportZip(
           continue;
         }
 
+        const resolvedReceiptPath =
+          resolveSandboxedMediaPath(
+            photo.file_path,
+            runtime.pdfRuntime.documentDirectory
+          ) ?? photo.file_path;
+
         // Mandatory sandbox containment verification before touching file
         assertPathInsideSandbox(
-          photo.file_path,
+          resolvedReceiptPath,
           runtime.pdfRuntime.documentDirectory
         );
 
@@ -924,7 +950,7 @@ export async function buildBasExportZip(
         const destReceiptUri = `${receiptsDirUri}${receiptFilename}`;
         assertPathInsideExportCache(destReceiptUri, cacheDir);
 
-        await runtime.copyFile(photo.file_path, destReceiptUri);
+        await runtime.copyFile(resolvedReceiptPath, destReceiptUri);
         copiedPhotoIds.add(photo.id);
         receiptPhotoCount += 1;
       }
@@ -942,6 +968,7 @@ export async function buildBasExportZip(
       receiptPhotoCount,
     };
   } finally {
+    unregisterActiveExportStagingDir(stagingDirName);
     // Always wipe the uncompressed staging folder inside /exports/, leaving only DocketPad_BAS_[Period].zip
     await runtime.deleteEntryIdempotent(stagingDirUri).catch(() => undefined);
   }

@@ -18,6 +18,7 @@ import { logger } from './logger';
 
 export const EXPORT_CACHE_SUBDIR = 'exports';
 export const BACKUP_STAGING_SUBDIR = 'backup_staging';
+export const BAS_STAGING_DIR_PREFIX = 'docketpad_bas_stage_';
 export const BACKGROUND_SHARE_GRACE_MS = 60_000;
 
 export interface ExportCacheFileEntry {
@@ -48,6 +49,30 @@ export interface PurgeExportCacheResult {
 }
 
 let lastShareHandoffStartedAtMs: number | null = null;
+const activeExportStagingDirs = new Set<string>();
+
+function normalizeStagingDirName(name: string): string {
+  return name.replace(/\/+$/, '').trim().toLowerCase();
+}
+
+/**
+ * Marks a staging directory inside `/exports/` (e.g. `docketpad_bas_stage_<token>`, `backup_staging`)
+ * as actively in-flight so concurrent background sweeps never delete it mid-export, while orphaned
+ * staging directories from crashed runs are swept cleanly once unregistered or on cold launch.
+ */
+export function registerActiveExportStagingDir(dirName: string): void {
+  const normalized = normalizeStagingDirName(dirName);
+  if (normalized.length > 0) {
+    activeExportStagingDirs.add(normalized);
+  }
+}
+
+export function unregisterActiveExportStagingDir(dirName: string): void {
+  const normalized = normalizeStagingDirName(dirName);
+  if (normalized.length > 0) {
+    activeExportStagingDirs.delete(normalized);
+  }
+}
 
 /**
  * Records that an OS share sheet handoff just began so an immediate `AppState -> background`
@@ -63,6 +88,7 @@ export function getLastShareHandoffMs(): number | null {
 
 export function resetShareHandoffState(): void {
   lastShareHandoffStartedAtMs = null;
+  activeExportStagingDirs.clear();
 }
 
 function normalizeCacheDir(cacheDirectory: string | null): string {
@@ -181,11 +207,12 @@ function isExportArtifactFile(name: string): boolean {
 }
 
 function isExportStagingDirectory(name: string): boolean {
-  const lower = name.toLowerCase();
+  const lower = normalizeStagingDirName(name);
   return (
     lower === BACKUP_STAGING_SUBDIR ||
     lower.startsWith('backup_restore_') ||
-    lower.startsWith('backup_rollback_')
+    lower.startsWith('backup_rollback_') ||
+    lower.startsWith(BAS_STAGING_DIR_PREFIX)
   );
 }
 
@@ -242,11 +269,14 @@ export async function purgeExportCache(
       }
 
       if (entry.isDirectory) {
-        if (!isExportStagingDirectory(entry.name)) {
+        if (
+          !isExportStagingDirectory(entry.name) ||
+          activeExportStagingDirs.has(normalizeStagingDirName(entry.name))
+        ) {
           skippedCount += 1;
           continue;
         }
-        // Staging folders are never shared externally; always sweep them immediately.
+        // Orphaned staging folders are never shared externally; always sweep them immediately.
         try {
           await fs.deleteFileIdempotent(entry.uri);
           sweptCount += 1;

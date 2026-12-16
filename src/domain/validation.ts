@@ -181,6 +181,9 @@ export function validateBusinessProfileInput(
     } else {
       normalizedAbn = normalizeDigits(abnRaw);
     }
+  } else if (raw.gst_registered) {
+    errors.abn =
+      'Enter your 11-digit Australian ABN when registered for GST (required for ATO Tax Invoices).';
   }
 
   if (!VALID_TRADE_PACKS.includes(raw.trade_pack)) {

@@ -736,11 +736,50 @@ export async function voidIssuedDocument(
       voided_at: params.nowIso,
     });
 
-    const jobDocs = await txRepos.documents.listByJobId(doc.job_id);
-    const hasActiveInvoice = jobDocs.some(
-      (d) => d.doc_type === 'invoice' && d.status !== 'void'
+    let jobDocs = await txRepos.documents.listByJobId(doc.job_id);
+
+    // If voiding a Credit Note, recompute the linked parent Invoice's status & paid_at
+    if (doc.doc_type === 'credit_note' && doc.related_document_id) {
+      const parentInvoice = jobDocs.find(
+        (d) => d.id === doc.related_document_id && d.doc_type === 'invoice'
+      );
+      if (
+        parentInvoice &&
+        parentInvoice.status !== 'void' &&
+        parentInvoice.status !== 'draft'
+      ) {
+        const remainingCredits = sumActiveCreditsForInvoice(
+          jobDocs,
+          parentInvoice.id
+        );
+        const summary = calculatePaymentSummary(
+          parentInvoice.total_cents,
+          parentInvoice.amount_paid_cents,
+          'sent',
+          remainingCredits
+        );
+        const nextPaidAt =
+          summary.derived_status === 'paid'
+            ? (parentInvoice.paid_at ?? params.nowIso)
+            : null;
+        if (
+          parentInvoice.status !== summary.derived_status ||
+          parentInvoice.paid_at !== nextPaidAt
+        ) {
+          await txRepos.documents.update(parentInvoice.id, {
+            status: summary.derived_status,
+            paid_at: nextPaidAt,
+          });
+          jobDocs = await txRepos.documents.listByJobId(doc.job_id);
+        }
+      }
+    }
+
+    const activeInvoices = jobDocs.filter(
+      (d) =>
+        d.doc_type === 'invoice' && d.status !== 'void' && d.status !== 'draft'
     );
-    if (!hasActiveInvoice) {
+    if (activeInvoices.length === 0) {
       const hasActiveQuote = jobDocs.some(
         (d) => d.doc_type === 'quote' && d.status !== 'void'
       );
@@ -749,7 +788,17 @@ export async function voidIssuedDocument(
         updated_at: params.nowIso,
       });
     } else {
-      await txRepos.jobs.update(doc.job_id, { updated_at: params.nowIso });
+      const hasUnpaidInvoice = activeInvoices.some((d) => {
+        if (d.status === 'paid') {
+          return false;
+        }
+        const invCredits = sumActiveCreditsForInvoice(jobDocs, d.id);
+        return d.total_cents - d.amount_paid_cents - invCredits > 0;
+      });
+      await txRepos.jobs.update(doc.job_id, {
+        status: hasUnpaidInvoice ? 'invoiced' : 'paid',
+        updated_at: params.nowIso,
+      });
     }
 
     voidedDoc = await txRepos.documents.getById(doc.id);

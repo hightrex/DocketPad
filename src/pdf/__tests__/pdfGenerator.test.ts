@@ -15,7 +15,9 @@ import {
   getExportCacheDir,
   markShareHandoffStarted,
   purgeExportCache,
+  registerActiveExportStagingDir,
   resetShareHandoffState,
+  unregisterActiveExportStagingDir,
   type ExportCacheFileSystem,
 } from '../../security';
 import {
@@ -695,30 +697,57 @@ describe('Zero-Trust On-Device ATO PDF Engine & Export Cache Purge', () => {
       ).toThrow(SandboxViolationError);
     });
 
-    it('skips directory entries such as active BAS staging folders during purgeExportCache', async () => {
-      const res = await purgeExportCache(
-        {
-          cacheDirectory: cacheDirUri,
-          ensureDirectoryExists: async () => undefined,
-          directoryExists: async () => true,
-          listDirectoryFiles: async (dirUri) => [
-            {
-              name: 'docketpad_bas_stage_xyz',
-              uri: `${dirUri}docketpad_bas_stage_xyz/`,
-              isDirectory: true,
-              modificationTimeMs: Date.now() - 120_000,
-            },
-          ],
-          deleteFileIdempotent: async () => {
-            throw new Error('Should not delete directory entries');
+    it('skips active registered BAS staging folders and unrelated directories, while sweeping orphaned BAS staging folders', async () => {
+      const deletedUris: string[] = [];
+      const mockFs: ExportCacheFileSystem = {
+        cacheDirectory: cacheDirUri,
+        ensureDirectoryExists: async () => undefined,
+        directoryExists: async () => true,
+        listDirectoryFiles: async (dirUri) => [
+          {
+            name: 'docketpad_bas_stage_xyz',
+            uri: `${dirUri}docketpad_bas_stage_xyz/`,
+            isDirectory: true,
+            modificationTimeMs: Date.now() - 120_000,
           },
+          {
+            name: 'unrelated_folder',
+            uri: `${dirUri}unrelated_folder/`,
+            isDirectory: true,
+            modificationTimeMs: Date.now() - 120_000,
+          },
+        ],
+        deleteFileIdempotent: async (uri) => {
+          deletedUris.push(uri);
         },
-        { minAgeMs: 0, respectActiveShareGrace: false }
-      );
+      };
 
-      expect(res.sweptCount).toBe(0);
-      expect(res.skippedCount).toBe(2);
-      expect(res.failedCount).toBe(0);
+      // 1. While registered as active in-flight, docketpad_bas_stage_xyz is skipped
+      registerActiveExportStagingDir('docketpad_bas_stage_xyz');
+      try {
+        const activeRes = await purgeExportCache(mockFs, {
+          minAgeMs: 0,
+          respectActiveShareGrace: false,
+        });
+        expect(activeRes.sweptCount).toBe(0);
+        expect(activeRes.skippedCount).toBe(4);
+        expect(activeRes.failedCount).toBe(0);
+        expect(deletedUris).toHaveLength(0);
+      } finally {
+        unregisterActiveExportStagingDir('docketpad_bas_stage_xyz');
+      }
+
+      // 2. Once unregistered (or orphaned after a crash), docketpad_bas_stage_xyz is swept while unrelated_folder stays untouched
+      const orphanRes = await purgeExportCache(mockFs, {
+        minAgeMs: 0,
+        respectActiveShareGrace: false,
+      });
+      expect(orphanRes.sweptCount).toBe(2);
+      expect(orphanRes.skippedCount).toBe(2);
+      expect(orphanRes.failedCount).toBe(0);
+      expect(deletedUris.every((u) => u.includes('docketpad_bas_stage_xyz'))).toBe(
+        true
+      );
     });
 
     it('preserves non-GST INVOICE title when historical doc has gst_registered=false even if profile later registers for GST (#5), isolates quote signatures (#9), and allows %20/%40 OS container paths (#6)', async () => {
@@ -820,6 +849,34 @@ describe('Zero-Trust On-Device ATO PDF Engine & Export Cache Purge', () => {
       expect(result.html).not.toContain('TAX INVOICE');
       expect(result.html).not.toContain('CUSTOMER ACCEPTANCE / SIGN-OFF');
       expect(result.html).not.toContain('Quote Signer');
+      // 3. Bug 9: Does not print mismatched quote_approval signer name/timestamp when document.signature_path differs
+      const mismatchedSigHtml = buildAtoDocumentHtml({
+        profile: makeBaseProfile({ gst_registered: true }),
+        client: makeBaseClient(),
+        document: {
+          doc_type: 'invoice',
+          doc_number: 'INV-9002',
+          status: 'sent',
+          amount_paid_cents: 0,
+          issued_at: '2026-12-06T00:00:00.000Z',
+          paid_at: null,
+          void_reason: null,
+          signature_path: 'file:///sandbox/docketpad_media/signatures/frozen_sig.png',
+          gst_registered: true,
+        },
+        lines: [makeLineItem()],
+        notes: null,
+        approvedPhotos: [],
+        signatureDataUri: `data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==`,
+        tradeMeta: {
+          quote_approval: {
+            signer_name: 'Different Signer',
+            signature_path: 'file:///sandbox/docketpad_media/signatures/newer_quote_sig.png',
+            signed_at: '2026-12-10T00:00:00.000Z',
+          },
+        },
+      });
+      expect(mismatchedSigHtml).not.toContain('Different Signer');
     });
   });
 });

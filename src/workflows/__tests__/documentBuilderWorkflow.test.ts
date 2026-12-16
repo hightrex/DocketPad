@@ -24,6 +24,7 @@ import {
   SandboxViolationError,
   type PhotoSandboxRuntime,
 } from '../../media/photoSandbox';
+import { buildAtoDocumentHtml } from '../../pdf';
 import {
   addLineItemToJob,
   applyQuickKitToJob,
@@ -42,6 +43,7 @@ import {
 import {
   ensureJobPersistedWithClient,
   FormValidationError,
+  overwritePhotoWithMarkup,
   removeSandboxedPhoto,
   saveOnboardingBusinessProfile,
 } from '../jobWorkspaceService';
@@ -848,5 +850,224 @@ describe('Quote/Invoice Builder Workflows, Audit-Safe Triggers & Share Handoff',
     });
     expect(radarPaidGuard.paid).toHaveLength(1);
     expect(radarPaidGuard.quotes).toHaveLength(0);
+  });
+
+  it('reverts parent invoice and job status when voiding a credit note, allows re-invoicing after settlement, and resolves rotated iOS container media paths', async () => {
+    const repos = createRepositories(executor);
+    const profile = await saveOnboardingBusinessProfile(repos, {
+      name: 'Southern Sparky Pty Ltd',
+      abn: '51 824 753 556',
+      gst_registered: true,
+      trade_pack: 'sparky',
+      licence_no: 'EC-888',
+      payid: '0412345678',
+      bsb: '062-000',
+      acc: '12345678',
+      biometric_lock_enabled: false,
+    });
+
+    const { job, client } = await ensureJobPersistedWithClient(executor, repos, {
+      existingJobId: null,
+      newClient: {
+        name: 'Harbour Civil Pty Ltd',
+        phone: '0411 000 111',
+        address: '12 Wharf Rd',
+        abn: '51824753556',
+      },
+      nowIso: '2026-12-10T08:00:00.000Z',
+      generateId: nextId,
+    });
+
+    await addLineItemToJob(executor, repos, {
+      jobId: job.id,
+      input: {
+        type: 'labour',
+        description: 'Switchboard repair',
+        qtyInput: '1',
+        unitPriceInput: '500.00',
+        is_tax_inclusive: true,
+        gst_applicable: true,
+      },
+      nowIso: '2026-12-10T08:05:00.000Z',
+      generateId: nextId,
+    });
+
+    // 1. Issue $500 invoice, settle via 100% Credit Note, then void the Credit Note -> reverts to 'sent' + unpaid
+    const inv1 = await issueDocumentForJob(executor, repos, {
+      jobId: job.id,
+      docType: 'invoice',
+      nowIso: '2026-12-10T08:10:00.000Z',
+      generateId: nextId,
+    });
+    const fullCn = await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: inv1.document.id,
+      reason: 'Issued credit in error',
+      nowIso: '2026-12-10T08:15:00.000Z',
+      generateId: nextId,
+    });
+    expect((await repos.documents.getById(inv1.document.id))?.status).toBe('paid');
+    expect((await repos.jobs.getById(job.id))?.status).toBe('paid');
+
+    await voidIssuedDocument(executor, repos, {
+      documentId: fullCn.creditNote.id,
+      reason: 'Voiding erroneous credit note',
+      nowIso: '2026-12-10T08:20:00.000Z',
+    });
+
+    const revertedSent = (await repos.documents.getById(inv1.document.id))!;
+    expect(revertedSent.status).toBe('sent');
+    expect(revertedSent.paid_at).toBeNull();
+    expect((await repos.jobs.getById(job.id))?.status).toBe('invoiced');
+
+    const radarUnpaid = buildHomeRadarModel({
+      jobs: [(await repos.jobs.getById(job.id))!],
+      clients: [client],
+      lineItemsByJobId: { [job.id]: await repos.lineItems.listByJobId(job.id) },
+      documentsByJobId: { [job.id]: await repos.documents.listByJobId(job.id) },
+      gstRegistered: true,
+    });
+    expect(radarUnpaid.unpaid).toHaveLength(1);
+    expect(radarUnpaid.paid).toHaveLength(0);
+    expect(radarUnpaid.totalUnpaidCents).toBe(50000);
+
+    const revertedHtml = buildAtoDocumentHtml({
+      profile,
+      client,
+      document: revertedSent,
+      lines: await repos.lineItems.listByJobId(job.id),
+      notes: null,
+      approvedPhotos: [],
+      creditedCents: 0,
+    });
+    expect(revertedHtml).not.toContain('PAID IN FULL');
+    expect(revertedHtml).toContain('DUE');
+
+    // 2. Record $150 deposit ('partial'), settle remaining $350 via Credit Note ('paid'), then void Credit Note -> reverts to 'partial'
+    await recordDocumentPayment(executor, repos, {
+      documentId: inv1.document.id,
+      paymentCents: 15000,
+      nowIso: '2026-12-10T09:00:00.000Z',
+    });
+    const balanceCn = await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: inv1.document.id,
+      reason: 'Temporary credit adjustment',
+      creditAmountCents: 35000,
+      nowIso: '2026-12-10T09:05:00.000Z',
+      generateId: nextId,
+    });
+    expect((await repos.documents.getById(inv1.document.id))?.status).toBe('paid');
+
+    await voidIssuedDocument(executor, repos, {
+      documentId: balanceCn.creditNote.id,
+      reason: 'Revert credit adjustment',
+      nowIso: '2026-12-10T09:10:00.000Z',
+    });
+    const revertedPartial = (await repos.documents.getById(inv1.document.id))!;
+    expect(revertedPartial.status).toBe('partial');
+    expect(revertedPartial.amount_paid_cents).toBe(15000);
+    expect(revertedPartial.paid_at).toBeNull();
+    expect((await repos.jobs.getById(job.id))?.status).toBe('invoiced');
+
+    // Settle remaining $350 via final Credit Note and issue a replacement Invoice on the same job
+    await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: inv1.document.id,
+      reason: 'Settle original invoice before re-billing',
+      creditAmountCents: 35000,
+      nowIso: '2026-12-10T09:15:00.000Z',
+      generateId: nextId,
+    });
+    const replacementInv = await issueDocumentForJob(executor, repos, {
+      jobId: job.id,
+      docType: 'invoice',
+      nowIso: '2026-12-10T09:20:00.000Z',
+      generateId: nextId,
+    });
+    expect(replacementInv.document.status).toBe('sent');
+    expect((await repos.jobs.getById(job.id))?.status).toBe('invoiced');
+
+    // 3. Rotated iOS container UUID media paths resolve cleanly for overwritePhotoWithMarkup & removeSandboxedPhoto
+    const currentDocPath = path.join(tempDir, 'new-container-docs');
+    const jobsMediaDir = path.join(currentDocPath, 'docketpad_media', 'jobs');
+    fs.mkdirSync(jobsMediaDir, { recursive: true });
+    const realOldPhotoFile = path.join(jobsMediaDir, 'legacy_photo.jpg');
+    const validMinimalJpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00,
+      ...new Array(64).fill(0x10),
+      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+      0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x7f, 0xff, 0xd9,
+    ]);
+    fs.writeFileSync(realOldPhotoFile, validMinimalJpeg);
+
+    const staleContainerUri =
+      'file:///var/mobile/Containers/Data/Application/OLD-UUID-1111/Documents/docketpad_media/jobs/legacy_photo.jpg';
+    await repos.photos.create({
+      id: 'photo-rotated-1',
+      job_id: job.id,
+      file_path: staleContainerUri,
+      type: 'job_proof',
+      include_on_pdf: true,
+      caption: 'Before iOS update',
+      created_at: '2026-12-10T08:00:00.000Z',
+    });
+
+    const newDocDirUri = `file://${currentDocPath}/`;
+    const toFs = (u: string) => (u.startsWith('file://') ? u.slice(7) : u);
+    const sandboxRuntime: PhotoSandboxRuntime = {
+      documentDirectory: newDocDirUri,
+      cacheDirectory: `file://${tempDir}/cache/`,
+      generateId: nextId,
+      async ensureDirectoryExists(dirUri: string) {
+        fs.mkdirSync(toFs(dirUri), { recursive: true });
+      },
+      async manipulateToJpegBase64() {
+        return {
+          uri: `file://${tempDir}/cache/manip_tmp.jpg`,
+          width: 400,
+          height: 300,
+          base64: validMinimalJpeg.toString('base64'),
+        };
+      },
+      async writeBase64File(targetUri: string, base64: string) {
+        fs.writeFileSync(toFs(targetUri), Buffer.from(base64, 'base64'));
+      },
+      async deleteFileIdempotent(uri: string) {
+        if (fs.existsSync(toFs(uri))) {
+          fs.unlinkSync(toFs(uri));
+        }
+      },
+    };
+
+    const markedUp = await overwritePhotoWithMarkup(repos, sandboxRuntime, {
+      photoId: 'photo-rotated-1',
+      flattenedUri: `file://${tempDir}/cache/flat.jpg`,
+      nowIso: '2026-12-10T09:30:00.000Z',
+    });
+    expect(markedUp.file_path.startsWith(newDocDirUri)).toBe(true);
+    expect(fs.existsSync(realOldPhotoFile)).toBe(false);
+    expect(fs.existsSync(toFs(markedUp.file_path))).toBe(true);
+
+    // Simulate another container rotation before deletion
+    const secondPhotoFile = path.join(jobsMediaDir, 'legacy_photo_2.jpg');
+    fs.writeFileSync(secondPhotoFile, validMinimalJpeg);
+    await repos.photos.create({
+      id: 'photo-rotated-2',
+      job_id: job.id,
+      file_path:
+        'file:///var/mobile/Containers/Data/Application/OLD-UUID-2222/Documents/docketpad_media/jobs/legacy_photo_2.jpg',
+      type: 'job_proof',
+      include_on_pdf: true,
+      caption: null,
+      created_at: '2026-12-10T09:31:00.000Z',
+    });
+    await removeSandboxedPhoto(
+      repos,
+      sandboxRuntime,
+      'photo-rotated-2',
+      '2026-12-10T09:32:00.000Z'
+    );
+    expect(fs.existsSync(secondPhotoFile)).toBe(false);
+    expect(await repos.photos.getById('photo-rotated-2')).toBeNull();
   });
 });

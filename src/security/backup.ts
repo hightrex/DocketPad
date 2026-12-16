@@ -21,10 +21,13 @@ import {
 } from '../media/photoSandbox';
 import {
   assertPathInsideExportCache,
+  BACKUP_STAGING_SUBDIR,
   buildBackupExportPath,
   getBackupStagingDir,
   getExportCacheDir,
   purgeExportCache,
+  registerActiveExportStagingDir,
+  unregisterActiveExportStagingDir,
   type ExportCacheFileSystem,
 } from './cachePurge';
 import {
@@ -614,6 +617,7 @@ export async function createEncryptedBackup(
   let zipBytes: Uint8Array | null = null;
   let containerBytes: Uint8Array | null = null;
 
+  registerActiveExportStagingDir(BACKUP_STAGING_SUBDIR);
   try {
     // Mandatory WAL checkpoint before reading SQLite .db file
     await runtime.checkpointDatabase();
@@ -693,6 +697,7 @@ export async function createEncryptedBackup(
       createdAtIso,
     };
   } finally {
+    unregisterActiveExportStagingDir(BACKUP_STAGING_SUBDIR);
     sourceKeyHex = '';
     if (zipBytes) {
       zipBytes.fill(0);
@@ -753,9 +758,11 @@ export async function restoreEncryptedBackup(
       .generateToken()
       .replace(/[^A-Za-z0-9_-]/g, '')
       .slice(0, 16) || 'restore';
-  const tempZipUri = `${exportsDir}backup_restore_${token}.zip`;
-  const extractDir = `${exportsDir}backup_restore_${token}/`;
-  const rollbackDir = `${exportsDir}backup_rollback_${token}/`;
+  const extractDirName = `backup_restore_${token}`;
+  const rollbackDirName = `backup_rollback_${token}`;
+  const tempZipUri = `${exportsDir}${extractDirName}.zip`;
+  const extractDir = `${exportsDir}${extractDirName}/`;
+  const rollbackDir = `${exportsDir}${rollbackDirName}/`;
 
   assertPathInsideExportCache(tempZipUri, cacheDir);
   assertPathInsideExportCache(extractDir, cacheDir);
@@ -765,6 +772,8 @@ export async function restoreEncryptedBackup(
   let rollbackPrepared = false;
   let restoredSuccessfully = false;
 
+  registerActiveExportStagingDir(extractDirName);
+  registerActiveExportStagingDir(rollbackDirName);
   try {
     await runtime.ensureDirectoryExists(exportsDir);
     await runtime.writeBinaryFile(tempZipUri, zipBytes);
@@ -892,6 +901,8 @@ export async function restoreEncryptedBackup(
     }
     throw err;
   } finally {
+    unregisterActiveExportStagingDir(extractDirName);
+    unregisterActiveExportStagingDir(rollbackDirName);
     sourceDbKeyHex = '';
     if (zipBytes) {
       zipBytes.fill(0);

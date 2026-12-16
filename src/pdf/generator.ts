@@ -93,7 +93,9 @@ export type PdfDocumentSnapshotFields = Pick<
 export interface BuildAtoHtmlInput {
   readonly profile: BusinessProfile;
   readonly client: Client | null;
-  readonly document: PdfDocumentSnapshotFields;
+  readonly document: PdfDocumentSnapshotFields & {
+    readonly signature_path?: string | null;
+  };
   readonly lines: readonly LineItem[];
   readonly notes: string | null;
   readonly approvedPhotos: readonly EmbeddedPdfPhoto[];
@@ -691,10 +693,18 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
       : '';
 
   const quoteApproval = tradeMeta.quote_approval;
-  const signatureSignedAt = quoteApproval?.signed_at
-    ? formatIsoDateTimeForPdf(quoteApproval.signed_at)
+  const docSigPath = input.document.signature_path;
+  const approvalMatchesDoc =
+    quoteApproval !== undefined &&
+    (docSigPath === undefined ||
+      docSigPath === quoteApproval.signature_path);
+  const signatureSignedAt =
+    approvalMatchesDoc && quoteApproval?.signed_at
+      ? formatIsoDateTimeForPdf(quoteApproval.signed_at)
+      : '';
+  const signatureSignerName = approvalMatchesDoc
+    ? quoteApproval?.signer_name?.trim() ?? ''
     : '';
-  const signatureSignerName = quoteApproval?.signer_name?.trim() ?? '';
 
   const signatureHtml = safeSignatureUri
     ? `<section class="signature-box">

@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
+  BackHandler,
   type AppStateStatus,
   Platform,
   StyleSheet,
@@ -32,6 +33,7 @@ function RootNavigator(): React.JSX.Element {
   const segments = useSegments();
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState);
   const [isLocked, setIsLocked] = useState(false);
+  const [coldStartLockChecked, setColdStartLockChecked] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlocking, setUnlocking] = useState(false);
 
@@ -98,10 +100,12 @@ function RootNavigator(): React.JSX.Element {
       setIsLocked(false);
       setUnlockError(null);
       coldStartLockCheckedRef.current = true;
+      setColdStartLockChecked(true);
       return;
     }
     if (!coldStartLockCheckedRef.current) {
       coldStartLockCheckedRef.current = true;
+      setColdStartLockChecked(true);
       setIsLocked(true);
       triggerUnlockPrompt().catch(() => {
         logger.warn('Cold launch biometric prompt failed');
@@ -176,6 +180,24 @@ function RootNavigator(): React.JSX.Element {
     }
   }, [isReady, error, profile, segments, router]);
 
+  const showPrivacyCurtain = privacyEnabled && appState !== 'active';
+  const showLockScreen =
+    privacyEnabled &&
+    (isLocked || !coldStartLockChecked) &&
+    appState === 'active';
+  const isVaultObscured = showPrivacyCurtain || showLockScreen;
+
+  // Trap Android hardware back button while locked or curtained so underlying <Stack /> routes cannot be navigated.
+  useEffect(() => {
+    if (!isVaultObscured) {
+      return;
+    }
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => {
+      sub.remove();
+    };
+  }, [isVaultObscured]);
+
   if (!isReady) {
     return (
       <View style={styles.centerScreen}>
@@ -194,17 +216,22 @@ function RootNavigator(): React.JSX.Element {
     );
   }
 
-  const showPrivacyCurtain = privacyEnabled && appState !== 'active';
-  const showLockScreen = privacyEnabled && isLocked && appState === 'active';
-
   return (
     <View style={styles.flex}>
-      <Stack
-        screenOptions={{
-          headerShown: false,
-          contentStyle: { backgroundColor: FIELD_COLORS.bg },
-        }}
-      />
+      <View
+        style={styles.flex}
+        importantForAccessibility={
+          isVaultObscured ? 'no-hide-descendants' : 'auto'
+        }
+        accessibilityElementsHidden={isVaultObscured}
+      >
+        <Stack
+          screenOptions={{
+            headerShown: false,
+            contentStyle: { backgroundColor: FIELD_COLORS.bg },
+          }}
+        />
+      </View>
       {showPrivacyCurtain ? (
         <View pointerEvents="none" style={styles.privacyCurtain}>
           <Text style={styles.curtainTitle}>DOCKETPAD</Text>

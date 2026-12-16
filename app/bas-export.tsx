@@ -202,6 +202,16 @@ export default function BasExportScreen(): React.JSX.Element {
         activePeriod.selection.endDate
       );
 
+      const voidedInvoiceIds = new Set<string>();
+      for (const job of jobs) {
+        const docs = documentsByJobId[job.id] ?? [];
+        for (const doc of docs) {
+          if (doc.doc_type === 'invoice' && doc.status === 'void') {
+            voidedInvoiceIds.add(doc.id);
+          }
+        }
+      }
+
       let invoiceCount = 0;
       const invoicedJobIds = new Set<string>();
       for (const job of jobs) {
@@ -214,7 +224,12 @@ export default function BasExportScreen(): React.JSX.Element {
             doc.status !== 'void' &&
             Number.isFinite(ms) &&
             ms >= bounds.startMs &&
-            ms <= bounds.endMs
+            ms <= bounds.endMs &&
+            !(
+              doc.doc_type === 'credit_note' &&
+              doc.related_document_id &&
+              voidedInvoiceIds.has(doc.related_document_id)
+            )
           ) {
             invoiceCount += 1;
             if (doc.doc_type === 'invoice') {

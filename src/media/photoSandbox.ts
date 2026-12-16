@@ -142,6 +142,15 @@ export function resolveSandboxedMediaPath(
   if (storedPath.startsWith(safeRoot)) {
     return storedPath;
   }
+  if (
+    storedPath.includes('..') ||
+    storedPath.includes('\\') ||
+    storedPath.includes('?') ||
+    storedPath.includes('#') ||
+    /[\u0000-\u001F\u007F]/.test(storedPath)
+  ) {
+    return storedPath;
+  }
   const marker = '/docketpad_media/';
   const markerIdx = storedPath.indexOf(marker);
   if (markerIdx === -1) {

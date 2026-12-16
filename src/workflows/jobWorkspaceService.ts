@@ -17,6 +17,7 @@ import {
   type PhotoType,
 } from '../db';
 import {
+  addGstToExclusiveCents,
   createSkippedBusinessProfile,
   validateBusinessProfileInput,
   validateClientInput,
@@ -28,6 +29,7 @@ import {
 import {
   assertSafeMediaFileDeletionPath,
   processAndSaveToSandbox,
+  resolveSandboxedMediaPath,
   type ImageSourceInput,
   type PhotoSandboxRuntime,
 } from '../media/photoSandbox';
@@ -322,6 +324,16 @@ export async function overwritePhotoWithMarkup(
     throw new Error(`Photo not found: ${params.photoId}`);
   }
 
+  const resolvedExistingPath =
+    resolveSandboxedMediaPath(
+      existing.file_path,
+      sandboxRuntime.documentDirectory
+    ) ?? existing.file_path;
+  assertSafeMediaFileDeletionPath(
+    resolvedExistingPath,
+    sandboxRuntime.documentDirectory
+  );
+
   const saved = await processAndSaveToSandbox(
     { uri: params.flattenedUri },
     { type: existing.type },
@@ -336,12 +348,8 @@ export async function overwritePhotoWithMarkup(
     throw err;
   }
 
-  if (existing.file_path !== saved.filePath) {
-    assertSafeMediaFileDeletionPath(
-      existing.file_path,
-      sandboxRuntime.documentDirectory
-    );
-    await sandboxRuntime.deleteFileIdempotent(existing.file_path);
+  if (resolvedExistingPath !== saved.filePath) {
+    await sandboxRuntime.deleteFileIdempotent(resolvedExistingPath);
   }
 
   const updated = await repos.photos.getById(existing.id);
@@ -364,13 +372,18 @@ export async function removeSandboxedPhoto(
   if (!existing) {
     return;
   }
+  const resolvedExistingPath =
+    resolveSandboxedMediaPath(
+      existing.file_path,
+      sandboxRuntime.documentDirectory
+    ) ?? existing.file_path;
   assertSafeMediaFileDeletionPath(
-    existing.file_path,
+    resolvedExistingPath,
     sandboxRuntime.documentDirectory
   );
   await repos.photos.deleteById(photoId);
   await repos.jobs.update(existing.job_id, { updated_at: nowIso });
-  await sandboxRuntime.deleteFileIdempotent(existing.file_path);
+  await sandboxRuntime.deleteFileIdempotent(resolvedExistingPath);
 }
 
 /**
@@ -402,6 +415,11 @@ export async function addReceiptMarkupLineItem(
     throw new FormValidationError(firstMsg, validation.errors);
   }
 
+  const storedCostPriceCents =
+    !params.isTaxInclusive && params.gstRegistered
+      ? addGstToExclusiveCents(validation.value.costPriceCents).total_cents
+      : validation.value.costPriceCents;
+
   const lineItem: LineItem = {
     id: params.generateId(),
     job_id: params.jobId,
@@ -411,7 +429,7 @@ export async function addReceiptMarkupLineItem(
     unit_price_cents: validation.value.unitPriceCents,
     is_tax_inclusive: params.isTaxInclusive,
     gst_applicable: params.gstRegistered,
-    cost_price_cents: validation.value.costPriceCents,
+    cost_price_cents: storedCostPriceCents,
   };
 
   await executor.withTransactionAsync(async (tx) => {

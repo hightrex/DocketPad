@@ -735,4 +735,55 @@ describe('DocketPad Core Field UI Workflows & Offline SQLite Persistence', () =>
     expect(Buffer.from(stripped).includes(Buffer.from(app14Adobe))).toBe(true);
     expect(Buffer.from(stripped).includes(Buffer.from(app1Exif))).toBe(false);
   });
+
+  it('requires an 11-digit ABN when gst_registered is true (Bug 6) and converts Ex-GST receipt cost to Inc-GST for BAS tracking (Bug 5)', async () => {
+    const missingAbnResult = validateBusinessProfileInput({
+      name: 'GST Sparky Pty Ltd',
+      abn: '',
+      gst_registered: true,
+      trade_pack: 'sparky',
+      licence_no: 'EC-123',
+      payid: '',
+      bsb: '',
+      acc: '',
+      biometric_lock_enabled: false,
+    });
+    expect(missingAbnResult.ok).toBe(false);
+    if (!missingAbnResult.ok) {
+      expect(missingAbnResult.errors.abn).toBeDefined();
+    }
+
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docketpad-exgst-'));
+    const exec2 = createNodeSqliteExecutor(path.join(tempDir, 'docketpad.db'));
+    await bootstrapEncryptedConnection(exec2, TEST_HEX_KEY);
+
+    const repos = createRepositories(exec2);
+    const { job } = await ensureJobPersistedWithClient(exec2, repos, {
+      existingJobId: null,
+      newClient: {
+        name: 'Ex-GST Receipt Client',
+        phone: '',
+        address: '',
+        abn: '',
+      },
+      nowIso: '2026-12-10T01:00:00.000Z',
+      generateId: () => 'job-exgst-1',
+    });
+
+    const exGstItem = await addReceiptMarkupLineItem(exec2, repos, {
+      jobId: job.id,
+      costInput: '100.00',
+      descriptionInput: 'Ex-GST Wholesale Part',
+      markupPct: 20,
+      isTaxInclusive: false,
+      gstRegistered: true,
+      nowIso: '2026-12-10T01:05:00.000Z',
+      generateId: () => 'li-exgst-1',
+    });
+    expect(exGstItem.unit_price_cents).toBe(12000);
+    // Stored cost_price_cents is normalised to Inc-GST ($110.00) so BAS extracts $10.00 GST paid
+    expect(exGstItem.cost_price_cents).toBe(11000);
+    await exec2.closeAsync();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
 });

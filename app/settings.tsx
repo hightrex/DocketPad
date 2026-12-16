@@ -25,6 +25,7 @@ import {
 import {
   assertSafeMediaFileDeletionPath,
   processAndSaveToSandbox,
+  resolveSandboxedMediaPath,
 } from '../src/media/photoSandbox';
 import {
   MAX_BACKUP_PASSPHRASE_LENGTH,
@@ -175,7 +176,7 @@ export default function SettingsScreen(): React.JSX.Element {
       setLastBackupAt(res.createdAtIso);
       setBannerError(null);
       setBannerSuccess(
-        `Encrypted backup ${res.filename} created (${res.photoCount} sandboxed photo${res.photoCount === 1 ? '' : 's'}).`
+        `Encrypted backup ${res.filename} prepared (${res.photoCount} sandboxed photo${res.photoCount === 1 ? '' : 's'}) and handed off to share sheet. Confirm it was saved in Files / iCloud / Google Drive.`
       );
     } catch (err) {
       setExportModalError(
@@ -273,11 +274,18 @@ export default function SettingsScreen(): React.JSX.Element {
       });
       if (oldLogo && oldLogo !== saved.filePath) {
         try {
-          assertSafeMediaFileDeletionPath(
-            oldLogo,
-            expoPhotoSandboxRuntime.documentDirectory
-          );
-          await expoPhotoSandboxRuntime.deleteFileIdempotent(oldLogo);
+          const resolvedOldLogo =
+            resolveSandboxedMediaPath(
+              oldLogo,
+              expoPhotoSandboxRuntime.documentDirectory
+            ) ?? oldLogo;
+          if (resolvedOldLogo !== saved.filePath) {
+            assertSafeMediaFileDeletionPath(
+              resolvedOldLogo,
+              expoPhotoSandboxRuntime.documentDirectory
+            );
+            await expoPhotoSandboxRuntime.deleteFileIdempotent(resolvedOldLogo);
+          }
         } catch {
           // Ignore non-sandbox legacy logo path.
         }
@@ -306,11 +314,16 @@ export default function SettingsScreen(): React.JSX.Element {
         logo_path: null,
       });
       try {
+        const resolvedOldLogo =
+          resolveSandboxedMediaPath(
+            oldLogo,
+            expoPhotoSandboxRuntime.documentDirectory
+          ) ?? oldLogo;
         assertSafeMediaFileDeletionPath(
-          oldLogo,
+          resolvedOldLogo,
           expoPhotoSandboxRuntime.documentDirectory
         );
-        await expoPhotoSandboxRuntime.deleteFileIdempotent(oldLogo);
+        await expoPhotoSandboxRuntime.deleteFileIdempotent(resolvedOldLogo);
       } catch {
         // Ignore cleanup failure for non-sandbox paths.
       }
@@ -375,7 +388,7 @@ export default function SettingsScreen(): React.JSX.Element {
             DocketPad stores everything offline on your phone only—no cloud server holds a copy. Export an encrypted <Text style={styles.boldText}>.dpbak</Text> file to iCloud Drive, Google Drive, or local Files regularly so a lost or smashed phone never destroys your invoices, receipts, or BAS records.
           </Text>
           <Text style={styles.backupMeta}>
-            Last backup: {formatShortDate(lastBackupAt)}
+            Last backup export initiated: {formatShortDate(lastBackupAt)}
           </Text>
 
           <View style={styles.buttonStack}>
@@ -425,7 +438,13 @@ export default function SettingsScreen(): React.JSX.Element {
           {profile?.logo_path ? (
             <View style={styles.logoPreviewRow}>
               <Image
-                source={{ uri: profile.logo_path }}
+                source={{
+                  uri:
+                    resolveSandboxedMediaPath(
+                      profile.logo_path,
+                      expoPhotoSandboxRuntime.documentDirectory
+                    ) ?? profile.logo_path,
+                }}
                 style={styles.logoPreview}
                 resizeMode="contain"
               />

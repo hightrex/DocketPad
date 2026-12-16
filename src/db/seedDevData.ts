@@ -190,7 +190,7 @@ export async function seedDevDataIfEmpty(
         unit_price_cents: 48_500,
         is_tax_inclusive: false,
         gst_applicable: true,
-        cost_price_cents: 38_000,
+        cost_price_cents: 41_800,
       },
       {
         id: 'li-seed-3',
@@ -225,7 +225,7 @@ export async function seedDevDataIfEmpty(
         unit_price_cents: 7_800,
         is_tax_inclusive: false,
         gst_applicable: true,
-        cost_price_cents: 5_900,
+        cost_price_cents: 6_490,
       },
     ],
     'job-seed-3': [
@@ -238,7 +238,7 @@ export async function seedDevDataIfEmpty(
         unit_price_cents: 64_000,
         is_tax_inclusive: false,
         gst_applicable: true,
-        cost_price_cents: 51_000,
+        cost_price_cents: 56_100,
       },
       {
         id: 'li-seed-7',
@@ -249,7 +249,7 @@ export async function seedDevDataIfEmpty(
         unit_price_cents: 4_500,
         is_tax_inclusive: false,
         gst_applicable: true,
-        cost_price_cents: 3_200,
+        cost_price_cents: 14_080,
       },
       {
         id: 'li-seed-8',
@@ -273,7 +273,7 @@ export async function seedDevDataIfEmpty(
         unit_price_cents: 9_500,
         is_tax_inclusive: false,
         gst_applicable: true,
-        cost_price_cents: 7_200,
+        cost_price_cents: 95_040,
       },
       {
         id: 'li-seed-10',
@@ -297,7 +297,7 @@ export async function seedDevDataIfEmpty(
         unit_price_cents: 39_000,
         is_tax_inclusive: false,
         gst_applicable: true,
-        cost_price_cents: 30_500,
+        cost_price_cents: 33_550,
       },
       {
         id: 'li-seed-12',
