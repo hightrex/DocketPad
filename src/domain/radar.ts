@@ -180,10 +180,7 @@ export function buildHomeRadarModel(input: BuildHomeRadarInput): HomeRadarModel 
       continue;
     }
 
-    if (
-      job.status === 'paid' ||
-      (job.status === 'invoiced' && nonVoidInvoices.length > 0)
-    ) {
+    if (job.status === 'paid' || nonVoidInvoices.length > 0) {
       const settledTotal =
         nonVoidInvoices.length > 0
           ? nonVoidInvoices.reduce((s, d) => s + d.total_cents, 0)

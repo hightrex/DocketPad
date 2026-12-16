@@ -665,12 +665,17 @@ export async function createEncryptedBackup(
     zipBytes = await runtime.readBinaryFile(tempZipUri);
     sourceKeyHex = await runtime.getSourceDatabaseKeyHex();
     containerBytes = wrapBackupContainer(zipBytes, sourceKeyHex);
+    sourceKeyHex = '';
+    zipBytes.fill(0);
+    zipBytes = null;
 
     const encryptedBytes = await encryptBackupBytes(
       containerBytes,
       input.passphrase,
       (byteCount) => runtime.getRandomBytes(byteCount)
     );
+    containerBytes.fill(0);
+    containerBytes = null;
 
     await runtime.deleteEntryIdempotent(dpbakUri);
     await runtime.writeBinaryFile(dpbakUri, encryptedBytes);
@@ -719,15 +724,27 @@ export async function restoreEncryptedBackup(
     throw new BackupPassphraseError('Enter your backup recovery passphrase.');
   }
 
-  const encryptedBytes = await runtime.readBinaryFile(input.backupFileUri);
+  let encryptedBytes: Uint8Array | null = await runtime.readBinaryFile(
+    input.backupFileUri
+  );
   let containerBytes: Uint8Array | null = null;
   let zipBytes: Uint8Array | null = null;
   let sourceDbKeyHex = '';
 
-  containerBytes = decryptBackupBytes(encryptedBytes, input.passphrase);
-  const unwrapped = unwrapBackupContainer(containerBytes);
-  sourceDbKeyHex = unwrapped.sourceDbKeyHex;
-  zipBytes = unwrapped.zipBytes;
+  try {
+    containerBytes = decryptBackupBytes(encryptedBytes, input.passphrase);
+  } finally {
+    encryptedBytes.fill(0);
+    encryptedBytes = null;
+  }
+  try {
+    const unwrapped = unwrapBackupContainer(containerBytes);
+    sourceDbKeyHex = unwrapped.sourceDbKeyHex;
+    zipBytes = unwrapped.zipBytes;
+  } finally {
+    containerBytes.fill(0);
+    containerBytes = null;
+  }
 
   const cacheDir = runtime.exportCacheFs.cacheDirectory;
   const exportsDir = getExportCacheDir(cacheDir);
@@ -751,6 +768,8 @@ export async function restoreEncryptedBackup(
   try {
     await runtime.ensureDirectoryExists(exportsDir);
     await runtime.writeBinaryFile(tempZipUri, zipBytes);
+    zipBytes.fill(0);
+    zipBytes = null;
 
     // Mandatory pre-extraction Zip-Slip / traversal inspection
     const entries = await runtime.listZipEntries(tempZipUri);
@@ -874,9 +893,6 @@ export async function restoreEncryptedBackup(
     throw err;
   } finally {
     sourceDbKeyHex = '';
-    if (containerBytes) {
-      containerBytes.fill(0);
-    }
     if (zipBytes) {
       zipBytes.fill(0);
     }

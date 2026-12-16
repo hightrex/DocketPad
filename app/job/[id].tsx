@@ -35,7 +35,6 @@ import {
   applyMarkupCents,
   calculateDocumentTotals,
   calculateRiggerShiftBreakdown,
-  canUseTradePack,
   createEmptyRiggerMeta,
   formatCentsToDollars,
   MAX_LENGTHS,
@@ -47,6 +46,7 @@ import {
   type RiggerShiftLineCandidate,
 } from '../../src/domain';
 import type { SignatureKioskPurpose } from '../../src/media/signatureSandbox';
+import { assertSafeMediaFileDeletionPath } from '../../src/media/photoSandbox';
 import {
   expoPhotoSandboxRuntime,
   pickOrCaptureImage,
@@ -77,7 +77,7 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
   const router = useRouter();
   const navigation = useNavigation();
   const params = useLocalSearchParams<{ id?: string }>();
-  const { isReady, executor, repositories, profile, entitlement } = useDocketPad();
+  const { isReady, executor, repositories, profile } = useDocketPad();
 
   const initialRouteId =
     typeof params.id === 'string' && params.id !== 'new' ? params.id : null;
@@ -564,6 +564,20 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
     if (tradeMetaSaveTimerRef.current) {
       clearTimeout(tradeMetaSaveTimerRef.current);
     }
+    if (
+      activeJobIdRef.current === null &&
+      (selectedClient !== null || newClientName.trim().length > 0)
+    ) {
+      try {
+        await ensureActiveJobId();
+      } catch (err) {
+        if (err instanceof FormValidationError) {
+          setClientErrors(err.fieldErrors);
+          setBannerError(err.message);
+          return;
+        }
+      }
+    }
     if (notesDirtyRef.current && activeJobIdRef.current !== null) {
       await persistNotesNow(latestNotesRef.current);
     }
@@ -587,6 +601,15 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         const docs = await repositories.documents.listByJobId(
           activeJobIdRef.current
         );
+        const hasNonVoidInvoice = docs.some(
+          (d) => d.doc_type === 'invoice' && d.status !== 'void'
+        );
+        if (!hasNonVoidInvoice && lineItems.length > 0) {
+          setBannerError(
+            'Issue an invoice in Quote / Invoice Builder before marking this job PAID (required for BAS & revenue tracking).'
+          );
+          return;
+        }
         const hasUnpaidInvoice = docs.some((d) => {
           if (
             d.doc_type !== 'invoice' ||
@@ -944,6 +967,7 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
     if (kioskPurpose === 'sign_timesheet') {
       const baseRigger =
         latestTradeMetaRef.current.rigger ?? createEmptyRiggerMeta();
+      const oldSigPath = baseRigger.supervisor_signature_path;
       const nextMeta: JobTradeMeta = {
         ...latestTradeMetaRef.current,
         rigger: {
@@ -962,9 +986,22 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
         trade_meta_json: serializeJobTradeMeta(nextMeta),
         updated_at: payload.signedAtIso,
       });
+      if (oldSigPath && oldSigPath !== payload.signaturePath) {
+        try {
+          assertSafeMediaFileDeletionPath(
+            oldSigPath,
+            expoPhotoSandboxRuntime.documentDirectory
+          );
+          await expoPhotoSandboxRuntime.deleteFileIdempotent(oldSigPath);
+        } catch {
+          // Ignore non-sandbox legacy path.
+        }
+      }
       return;
     }
 
+    const oldQuoteSigPath =
+      latestTradeMetaRef.current.quote_approval?.signature_path ?? null;
     const nextMeta: JobTradeMeta = {
       ...latestTradeMetaRef.current,
       quote_approval: {
@@ -989,6 +1026,23 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
       await repositories.documents.update(activeQuote.id, {
         signature_path: payload.signaturePath,
       });
+    }
+    if (
+      oldQuoteSigPath &&
+      oldQuoteSigPath !== payload.signaturePath &&
+      !docs.some(
+        (d) => d.id !== activeQuote?.id && d.signature_path === oldQuoteSigPath
+      )
+    ) {
+      try {
+        assertSafeMediaFileDeletionPath(
+          oldQuoteSigPath,
+          expoPhotoSandboxRuntime.documentDirectory
+        );
+        await expoPhotoSandboxRuntime.deleteFileIdempotent(oldQuoteSigPath);
+      } catch {
+        // Ignore non-sandbox legacy path.
+      }
     }
   };
 
@@ -1329,11 +1383,7 @@ export default function JobWorkspaceScreen(): React.JSX.Element {
 
           {/* MODULAR TRADE PACK SECTION */}
           <TradePackWorkspaceCard
-            tradePack={
-              profile?.trade_pack && canUseTradePack(entitlement, profile.trade_pack)
-                ? profile.trade_pack
-                : 'general'
-            }
+            tradePack={profile?.trade_pack ?? 'general'}
             tradeMeta={tradeMeta}
             onChangeTradeMeta={handleTradeMetaChange}
             onAddAuthorisedLineItem={handleAddAuthorisedLineItem}

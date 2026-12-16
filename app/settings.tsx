@@ -17,15 +17,7 @@ import {
   FieldTextInput,
   FieldToggleRow,
 } from '../src/components';
-import {
-  canUseCustomLogo,
-  createSkippedBusinessProfile,
-  evaluateMonthlyInvoiceAllowance,
-  FREE_MONTHLY_ISSUED_INVOICE_LIMIT,
-  getCalendarMonthBounds,
-  PRO_PRICING_DISPLAY,
-  type MonthlyInvoiceAllowance,
-} from '../src/domain';
+import { createSkippedBusinessProfile } from '../src/domain';
 import {
   expoPhotoSandboxRuntime,
   pickOrCaptureImage,
@@ -71,18 +63,11 @@ export default function SettingsScreen(): React.JSX.Element {
     isReady,
     repositories,
     profile,
-    entitlement,
     refreshProfile,
-    purchasePro,
-    restorePro,
-    setDevProOverride,
     reloadDatabase,
   } = useDocketPad();
 
   const [lastBackupAt, setLastBackupAt] = useState<string | null>(null);
-  const [allowance, setAllowance] = useState<MonthlyInvoiceAllowance | null>(
-    null
-  );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
@@ -108,24 +93,9 @@ export default function SettingsScreen(): React.JSX.Element {
     if (!repositories) {
       return;
     }
-    const nowIso = new Date().toISOString();
-    const bounds = getCalendarMonthBounds(nowIso);
-    const [backupIso, usedCount] = await Promise.all([
-      getLastBackupTimestampAsync().catch(() => null),
-      repositories.documents.countIssuedInvoicesInRange(
-        bounds.startIso,
-        bounds.endExclusiveIso
-      ),
-    ]);
+    const backupIso = await getLastBackupTimestampAsync().catch(() => null);
     setLastBackupAt(backupIso);
-    setAllowance(
-      evaluateMonthlyInvoiceAllowance({
-        entitlement,
-        issuedInvoicesThisMonth: usedCount,
-        nowIso,
-      })
-    );
-  }, [repositories, entitlement]);
+  }, [repositories]);
 
   useFocusEffect(
     useCallback(() => {
@@ -136,7 +106,6 @@ export default function SettingsScreen(): React.JSX.Element {
   );
 
   const biometricEnabled = Boolean(profile?.biometric_lock_enabled);
-  const logoAllowed = canUseCustomLogo(entitlement);
 
   const handleToggleBiometricLock = async (nextEnabled: boolean) => {
     if (!repositories || busyAction) {
@@ -267,6 +236,8 @@ export default function SettingsScreen(): React.JSX.Element {
         `Backup restored and re-keyed to this device (${res.restoredPhotoCount} photo${res.restoredPhotoCount === 1 ? '' : 's'} restored).`
       );
     } catch (err) {
+      // Restore may have closed and rolled back the singleton DB; always rebind context to the live handle.
+      await reloadDatabase().catch(() => undefined);
       setRestoreModalError(
         err instanceof Error
           ? err.message
@@ -279,12 +250,6 @@ export default function SettingsScreen(): React.JSX.Element {
 
   const handlePickCustomLogo = async () => {
     if (!repositories || busyAction) {
-      return;
-    }
-    if (!logoAllowed) {
-      setBannerError(
-        'Custom business logo on A4 PDFs requires DocketPad Pro (one-time unlock below).'
-      );
       return;
     }
     setBannerError(null);
@@ -360,75 +325,6 @@ export default function SettingsScreen(): React.JSX.Element {
     }
   };
 
-  const handlePurchasePro = async () => {
-    if (busyAction) {
-      return;
-    }
-    setBusyAction('pro-buy');
-    setBannerError(null);
-    setBannerSuccess(null);
-    try {
-      const next = await purchasePro();
-      if (next.isPro) {
-        setBannerSuccess(
-          'DocketPad Pro unlocked! Unlimited invoices, Quick Kits, Trade Packs, Logo, & BAS ZIP are active.'
-        );
-      }
-    } catch (err) {
-      setBannerError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to complete Pro unlock.'
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleRestorePro = async () => {
-    if (busyAction) {
-      return;
-    }
-    setBusyAction('pro-restore');
-    setBannerError(null);
-    setBannerSuccess(null);
-    try {
-      const next = await restorePro();
-      if (next.isPro) {
-        setBannerSuccess('Previous DocketPad Pro purchase restored.');
-      } else {
-        setBannerError('No previous DocketPad Pro purchase found.');
-      }
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Unable to restore purchase.'
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleDevTierToggle = async () => {
-    if (!__DEV__ || busyAction) {
-      return;
-    }
-    setBusyAction('dev-tier');
-    setBannerError(null);
-    try {
-      const nextTier = entitlement.isPro ? 'free' : 'pro';
-      await setDevProOverride(nextTier);
-      setBannerSuccess(
-        `[DEV] Switched entitlement mode to ${nextTier.toUpperCase()}.`
-      );
-    } catch (err) {
-      setBannerError(
-        err instanceof Error ? err.message : 'Unable to toggle dev Pro state.'
-      );
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   return (
     <SafeAreaView style={styles.root}>
       <View style={styles.topHeader}>
@@ -447,7 +343,7 @@ export default function SettingsScreen(): React.JSX.Element {
         <View style={styles.flex}>
           <Text style={styles.title}>SETTINGS &amp; VAULT</Text>
           <Text style={styles.subtitle}>
-            Offline Security • Portable Backup • Pro
+            Offline Security • Portable Backup
           </Text>
         </View>
       </View>
@@ -518,87 +414,7 @@ export default function SettingsScreen(): React.JSX.Element {
           </Text>
         </View>
 
-        {/* 3. MONETIZATION: ONE-TIME PRO UNLOCK */}
-        <View style={styles.card}>
-          <View style={styles.proHeaderRow}>
-            <Text style={styles.sectionTitle}>
-              DOCKETPAD PRO (NO SUBSCRIPTIONS)
-            </Text>
-            <View
-              style={[
-                styles.tierPill,
-                entitlement.isPro ? styles.tierPillPro : styles.tierPillFree,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.tierPillText,
-                  entitlement.isPro
-                    ? styles.tierPillTextDark
-                    : styles.tierPillTextLight,
-                ]}
-              >
-                {entitlement.isPro ? 'PRO ACTIVE' : 'FREE TIER'}
-              </Text>
-            </View>
-          </View>
-
-          {!entitlement.isPro && allowance ? (
-            <Text style={styles.proUsageText}>
-              Monthly Invoice Allowance: {allowance.usedCount} /{' '}
-              {FREE_MONTHLY_ISSUED_INVOICE_LIMIT} issued PDF invoices used in{' '}
-              {allowance.monthKey}.
-            </Text>
-          ) : (
-            <Text style={styles.proUsageText}>
-              Unlimited PDF invoices, custom logo, Quick Kits, Trade Packs &amp; 1-Tap BAS ZIP active.
-            </Text>
-          )}
-
-          <Text style={styles.helperText}>
-            Free includes unlimited jobs, notes, photos, quotes, and up to 5 issued PDF invoices/month. One-time upgrade ({PRO_PRICING_DISPLAY}) unlocks unlimited invoices, Custom Logo, Quick Kits, Trade Packs, and 1-Tap Quarterly BAS ZIP Export.
-          </Text>
-          <Text style={styles.sovereigntyNote}>
-            Data Sovereignty Guarantee: Free users are NEVER locked out of reading, viewing, or exporting existing jobs, invoices, or encrypted .dpbak backups.
-          </Text>
-
-          {!entitlement.isPro ? (
-            <View style={styles.buttonStack}>
-              <FieldButton
-                label="UNLOCK DOCKETPAD PRO (ONE-TIME)"
-                variant="primary"
-                loading={busyAction === 'pro-buy'}
-                onPress={handlePurchasePro}
-              />
-              <FieldButton
-                label="RESTORE PREVIOUS PURCHASE"
-                variant="secondary"
-                loading={busyAction === 'pro-restore'}
-                onPress={handleRestorePro}
-              />
-            </View>
-          ) : null}
-
-          {__DEV__ ? (
-            <View style={styles.devBox}>
-              <Text style={styles.devTitle}>
-                DEV MODE TEST TOGGLE (ONLY IN __DEV__)
-              </Text>
-              <FieldButton
-                label={
-                  entitlement.isPro
-                    ? '[DEV] SWITCH TO FREE TIER'
-                    : '[DEV] SWITCH TO PRO TIER'
-                }
-                variant="outline"
-                loading={busyAction === 'dev-tier'}
-                onPress={handleDevTierToggle}
-              />
-            </View>
-          ) : null}
-        </View>
-
-        {/* 4. BUSINESS PROFILE & CUSTOM LOGO */}
+        {/* 3. BUSINESS PROFILE & CUSTOM LOGO */}
         <View style={styles.card}>
           <Text style={styles.sectionTitle}>BUSINESS PROFILE &amp; LOGO</Text>
           <Text style={styles.profileSummary}>
@@ -631,11 +447,9 @@ export default function SettingsScreen(): React.JSX.Element {
             />
             <FieldButton
               label={
-                logoAllowed
-                  ? profile?.logo_path
-                    ? 'CHANGE BUSINESS LOGO'
-                    : 'UPLOAD BUSINESS LOGO'
-                  : '🔒 CUSTOM BUSINESS LOGO (PRO)'
+                profile?.logo_path
+                  ? 'CHANGE BUSINESS LOGO'
+                  : 'UPLOAD BUSINESS LOGO'
               }
               variant="outline"
               loading={busyAction === 'logo'}

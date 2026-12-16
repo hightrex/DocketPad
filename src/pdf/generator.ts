@@ -37,6 +37,7 @@ import {
 } from '../domain/tradePacks';
 import {
   assertPathInsideSandbox,
+  resolveSandboxedMediaPath,
   SandboxViolationError,
 } from '../media/photoSandbox';
 import {
@@ -104,7 +105,6 @@ export interface BuildAtoHtmlInput {
   readonly relatedDocNumber?: string | null;
   readonly creditedCents?: number;
   readonly generatedAtIso?: string;
-  readonly isPro?: boolean;
 }
 
 export interface GenerateDocumentPdfInput {
@@ -121,7 +121,6 @@ export interface GenerateDocumentPdfInput {
   readonly creditedCents?: number;
   readonly generatedAtIso?: string;
   readonly skipPreExportCachePurge?: boolean;
-  readonly isPro?: boolean;
 }
 
 export interface PdfGeneratorRuntime {
@@ -295,23 +294,24 @@ async function loadSandboxedImageDataUri(
   readFileAsBase64: (uri: string) => Promise<string>,
   fallbackMime: 'image/jpeg' | 'image/png'
 ): Promise<string | null> {
-  if (!filePath || filePath.trim().length === 0) {
+  const resolvedPath = resolveSandboxedMediaPath(filePath, documentDirectory);
+  if (!resolvedPath) {
     return null;
   }
-  assertPathInsideSandbox(filePath, documentDirectory);
-  const lower = filePath.toLowerCase();
+  assertPathInsideSandbox(resolvedPath, documentDirectory);
+  const lower = resolvedPath.toLowerCase();
   if (lower.includes('/receipts/')) {
     throw new PdfReceiptExclusionError(
       'Refusing to read image from private receipts directory.'
     );
   }
-  if (lower.includes('/sqlite/') || !ALLOWED_IMAGE_EXT_REGEX.test(filePath)) {
+  if (lower.includes('/sqlite/') || !ALLOWED_IMAGE_EXT_REGEX.test(resolvedPath)) {
     throw new SandboxViolationError(
       'Refusing non-image or restricted database path inside sandbox.'
     );
   }
-  const base64 = await readFileAsBase64(filePath);
-  const mime = inferImageMimeType(filePath, fallbackMime);
+  const base64 = await readFileAsBase64(resolvedPath);
+  const mime = inferImageMimeType(resolvedPath, fallbackMime);
   return sanitizeBase64ToDataUri(base64, mime);
 }
 
@@ -325,11 +325,12 @@ export async function loadSandboxedSignatureDataUri(
   documentDirectory: string | null,
   readFileAsBase64: (uri: string) => Promise<string>
 ): Promise<string | null> {
-  if (!signaturePath || signaturePath.trim().length === 0) {
+  const resolvedPath = resolveSandboxedMediaPath(signaturePath, documentDirectory);
+  if (!resolvedPath) {
     return null;
   }
-  assertPathInsideSandbox(signaturePath, documentDirectory);
-  const lower = signaturePath.toLowerCase();
+  assertPathInsideSandbox(resolvedPath, documentDirectory);
+  const lower = resolvedPath.toLowerCase();
   if (lower.includes('/receipts/')) {
     throw new PdfReceiptExclusionError(
       'Refusing to read signature from private receipts directory.'
@@ -340,7 +341,7 @@ export async function loadSandboxedSignatureDataUri(
       'Refusing non-PNG or restricted path for signature inside sandbox.'
     );
   }
-  const base64 = await readFileAsBase64(signaturePath);
+  const base64 = await readFileAsBase64(resolvedPath);
   return sanitizeBase64ToDataUri(base64, 'image/png');
 }
 
@@ -366,11 +367,19 @@ export async function loadApprovedPdfPhotos(
       continue;
     }
 
-    // Re-verify sandbox containment & receipt exclusion right before reading disk.
-    assertPhotoAllowedOnPdf(photo, documentDirectory);
+    const resolvedPath =
+      resolveSandboxedMediaPath(photo.file_path, documentDirectory) ??
+      photo.file_path;
+    const resolvedPhoto: Photo =
+      resolvedPath === photo.file_path
+        ? photo
+        : { ...photo, file_path: resolvedPath };
 
-    const base64 = await readFileAsBase64(photo.file_path);
-    const mime = inferImageMimeType(photo.file_path, 'image/jpeg');
+    // Re-verify sandbox containment & receipt exclusion right before reading disk.
+    assertPhotoAllowedOnPdf(resolvedPhoto, documentDirectory);
+
+    const base64 = await readFileAsBase64(resolvedPhoto.file_path);
+    const mime = inferImageMimeType(resolvedPhoto.file_path, 'image/jpeg');
     const dataUri = sanitizeBase64ToDataUri(base64, mime);
 
     approved.push({
@@ -547,8 +556,7 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
     creditedCents,
   });
 
-  const isPro = input.isPro !== false;
-  const safeLogoUri = isPro ? assertSafeDataUri(input.logoDataUri) : null;
+  const safeLogoUri = assertSafeDataUri(input.logoDataUri);
   const safeSignatureUri = assertSafeDataUri(input.signatureDataUri);
   const safeSupervisorSignatureUri = assertSafeDataUri(
     input.supervisorSignatureDataUri
@@ -1518,11 +1526,7 @@ export function buildAtoDocumentHtml(input: BuildAtoHtmlInput): string {
     ${photoGridHtml}
 
     <footer class="footer-note">
-      ${
-        isPro
-          ? `Generated offline on device by DocketPad • ${escapeHtml(docNumber)}`
-          : `Generated offline on device with DocketPad (Free) • ${escapeHtml(docNumber)}`
-      }
+      Generated offline on device by DocketPad • ${escapeHtml(docNumber)}
     </footer>
 
     ${riggerTimesheetPageHtml}
@@ -1552,17 +1556,13 @@ export async function generateDocumentPdf(
   const resolvedTradeMeta =
     input.tradeMeta ?? parseJobTradeMeta(input.tradeMetaJson);
 
-  const isPro = input.isPro !== false;
-
-  // 2. Load logo (Pro only) & PNG signatures strictly from app-private sandbox
-  const logoDataUri = isPro
-    ? await loadSandboxedImageDataUri(
-        input.profile.logo_path,
-        runtime.documentDirectory,
-        runtime.readFileAsBase64,
-        'image/png'
-      )
-    : null;
+  // 2. Load logo & PNG signatures strictly from app-private sandbox
+  const logoDataUri = await loadSandboxedImageDataUri(
+    input.profile.logo_path,
+    runtime.documentDirectory,
+    runtime.readFileAsBase64,
+    'image/png'
+  );
   const effectiveSignaturePath =
     input.document.signature_path ??
     (input.document.doc_type === 'quote'
@@ -1606,7 +1606,6 @@ export async function generateDocumentPdf(
     relatedDocNumber: input.relatedDocNumber,
     creditedCents,
     generatedAtIso: input.generatedAtIso,
-    isPro,
   });
 
   const { totals } = resolveAuthoritativePdfTotals({

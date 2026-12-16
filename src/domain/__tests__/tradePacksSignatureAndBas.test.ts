@@ -1202,5 +1202,127 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
       expect(q2Zip.summary.csvContent).toContain("CREDIT_NOTE,'-110.00,'-10.00,0.00,0.00");
       expect(q2Zip.invoicePdfCount).toBe(1);
     });
+
+    it('resolves restored signature_path from a prior device container, computes qty & ex-GST supplier expenses, and never double-deducts credit notes on voided invoices', async () => {
+      // Bug 2: Restored signature_path pointing to an old iOS container UUID still resolves inside current sandbox
+      const sigFile = path.join(
+        docDirUri.slice(7),
+        'docketpad_media',
+        'signatures',
+        'sig_restored.png'
+      );
+      fs.writeFileSync(sigFile, Buffer.from(VALID_1X1_PNG_BASE64, 'base64'));
+      const oldDeviceSigPath =
+        'file:///var/mobile/Containers/Data/Application/OLD-UUID-1234/Documents/docketpad_media/signatures/sig_restored.png';
+      const loadedSig = await loadSandboxedSignatureDataUri(
+        oldDeviceSigPath,
+        docDirUri,
+        async (uri) =>
+          fs.readFileSync(uri.slice(7)).toString('base64')
+      );
+      expect(loadedSig).toContain('data:image/png;base64,');
+
+      // Bug 3 & Bug 5: Supplier expenses use frozen doc.gst_registered (even if profile.gst_registered later changes),
+      // and credit notes linked to a voided invoice are not emitted as negative sales
+      const q2 = resolveAustralianQuarter(2, 2027);
+      const client = makeClient();
+      const jobExp: Job = {
+        id: 'job-exp',
+        client_id: client.id,
+        status: 'paid',
+        trade_meta_json: null,
+        notes: null,
+        created_at: '2026-10-10T01:00:00.000Z',
+        updated_at: '2026-10-10T02:00:00.000Z',
+      };
+      const expItems: readonly LineItem[] = [
+        {
+          id: 'li-exp-1',
+          job_id: jobExp.id,
+          type: 'part',
+          description: 'LED Battens',
+          qty: 1,
+          unit_price_cents: 110000,
+          is_tax_inclusive: true,
+          gst_applicable: true,
+          cost_price_cents: 22000,
+        },
+      ];
+      const expInv: DocumentRecord = {
+        id: 'doc-exp-inv',
+        job_id: jobExp.id,
+        doc_type: 'invoice',
+        doc_number: 'INV-2001',
+        status: 'paid',
+        subtotal_cents: 100000,
+        gst_cents: 10000,
+        total_cents: 110000,
+        amount_paid_cents: 110000,
+        signature_path: null,
+        issued_at: '2026-10-12T00:00:00.000Z',
+        paid_at: '2026-10-12T05:00:00.000Z',
+        related_document_id: null,
+        lines_snapshot_json: JSON.stringify(expItems),
+        void_reason: null,
+        voided_at: null,
+        gst_registered: true,
+      };
+      const voidInv: DocumentRecord = {
+        id: 'doc-void-inv',
+        job_id: jobExp.id,
+        doc_type: 'invoice',
+        doc_number: 'INV-2002',
+        status: 'void',
+        subtotal_cents: 10000,
+        gst_cents: 1000,
+        total_cents: 11000,
+        amount_paid_cents: 0,
+        signature_path: null,
+        issued_at: '2026-10-15T00:00:00.000Z',
+        paid_at: null,
+        related_document_id: null,
+        lines_snapshot_json: null,
+        void_reason: 'Voided test',
+        voided_at: '2026-10-16T00:00:00.000Z',
+        gst_registered: true,
+      };
+      const orphanedCn: DocumentRecord = {
+        id: 'doc-orphan-cn',
+        job_id: jobExp.id,
+        doc_type: 'credit_note',
+        doc_number: 'CN-2003',
+        status: 'sent',
+        subtotal_cents: 10000,
+        gst_cents: 1000,
+        total_cents: 11000,
+        amount_paid_cents: 0,
+        signature_path: null,
+        issued_at: '2026-10-17T00:00:00.000Z',
+        paid_at: null,
+        related_document_id: voidInv.id,
+        lines_snapshot_json: null,
+        void_reason: 'Legacy link',
+        voided_at: null,
+        gst_registered: true,
+      };
+
+      const csv = buildBasSummaryCsv({
+        period: {
+          periodLabel: q2.label,
+          startDate: q2.startDate,
+          endDate: q2.endDate,
+        },
+        profile: makeProfile({ gst_registered: false }),
+        clients: [client],
+        jobs: [jobExp],
+        lineItemsByJobId: { [jobExp.id]: expItems },
+        documentsByJobId: { [jobExp.id]: [expInv, voidInv, orphanedCn] },
+        photosByJobId: {},
+      });
+      expect(csv.totalExpensesCents).toBe(22000);
+      expect(csv.totalGstPaidCents).toBe(2000);
+      expect(csv.totalGrossCents).toBe(110000);
+      expect(csv.totalGstCollectedCents).toBe(10000);
+    });
   });
 });

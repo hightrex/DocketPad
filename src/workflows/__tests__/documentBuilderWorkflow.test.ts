@@ -749,5 +749,104 @@ describe('Quote/Invoice Builder Workflows, Audit-Safe Triggers & Share Handoff',
     expect(guardRadar.unpaid).toHaveLength(1);
     expect(guardRadar.paid).toHaveLength(0);
     expect(guardRadar.totalUnpaidCents).toBe(22000);
+
+    // Bug 5: Voiding an invoice with recorded payments or an active linked credit note is rejected
+    const invForCredit = await repos.documents.listByJobId(job2.id);
+    const activeInv = invForCredit.find((d) => d.doc_type === 'invoice')!;
+    await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: activeInv.id,
+      reason: 'Partial adjustment',
+      creditAmountCents: 5000,
+      nowIso: '2026-12-06T10:00:00.000Z',
+      generateId: nextId,
+    });
+    await expect(
+      voidIssuedDocument(executor, repos, {
+        documentId: activeInv.id,
+        reason: 'Attempt void after credit note',
+        nowIso: '2026-12-06T10:05:00.000Z',
+      })
+    ).rejects.toThrow(AuditTrailViolationError);
+
+    // Bug 9: convertQuoteToInvoice drops quote signature when line items were modified after signing
+    const { job: jobMod } = await ensureJobPersistedWithClient(executor, repos, {
+      existingJobId: null,
+      existingClientId: client2.id,
+      nowIso: '2026-12-07T08:00:00.000Z',
+      generateId: nextId,
+    });
+    await addLineItemToJob(executor, repos, {
+      jobId: jobMod.id,
+      input: {
+        type: 'labour',
+        description: 'Original quote item',
+        qtyInput: '1',
+        unitPriceInput: '550.00',
+        is_tax_inclusive: true,
+        gst_applicable: true,
+      },
+      nowIso: '2026-12-07T08:05:00.000Z',
+      generateId: nextId,
+    });
+    const signedQuote = await issueDocumentForJob(executor, repos, {
+      jobId: jobMod.id,
+      docType: 'quote',
+      signaturePath: 'file:///sandbox/docketpad_media/signatures/sig_q.png',
+      nowIso: '2026-12-07T08:10:00.000Z',
+      generateId: nextId,
+    });
+    await addLineItemToJob(executor, repos, {
+      jobId: jobMod.id,
+      input: {
+        type: 'part',
+        description: 'Added extra part after quote signed',
+        qtyInput: '1',
+        unitPriceInput: '220.00',
+        is_tax_inclusive: true,
+        gst_applicable: true,
+      },
+      nowIso: '2026-12-07T08:15:00.000Z',
+      generateId: nextId,
+    });
+    const convertedModified = await convertQuoteToInvoice(executor, repos, {
+      quoteId: signedQuote.document.id,
+      nowIso: '2026-12-07T08:20:00.000Z',
+      generateId: nextId,
+    });
+    expect(convertedModified.invoice.signature_path).toBeNull();
+
+    // Bug 10: Multiple partial credit notes settle exact remaining GST without rounding drift
+    const partialCn1 = await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: convertedModified.invoice.id,
+      reason: 'Partial credit 1',
+      creditAmountCents: 38500,
+      nowIso: '2026-12-07T09:00:00.000Z',
+      generateId: nextId,
+    });
+    const partialCn2 = await issueCreditNoteForInvoice(executor, repos, {
+      invoiceId: convertedModified.invoice.id,
+      reason: 'Final partial credit 2',
+      creditAmountCents: 38500,
+      nowIso: '2026-12-07T09:05:00.000Z',
+      generateId: nextId,
+    });
+    expect(partialCn1.creditNote.gst_cents + partialCn2.creditNote.gst_cents).toBe(
+      convertedModified.invoice.gst_cents
+    );
+
+    // Bug 14: Paid job with converted quote stays in Paid tab even if job.status is toggled to active
+    await repos.jobs.update(jobMod.id, {
+      status: 'active',
+      updated_at: '2026-12-07T09:10:00.000Z',
+    });
+    const radarPaidGuard = buildHomeRadarModel({
+      jobs: [(await repos.jobs.getById(jobMod.id))!],
+      clients: [client2],
+      lineItemsByJobId: { [jobMod.id]: await repos.lineItems.listByJobId(jobMod.id) },
+      documentsByJobId: { [jobMod.id]: await repos.documents.listByJobId(jobMod.id) },
+      gstRegistered: true,
+    });
+    expect(radarPaidGuard.paid).toHaveLength(1);
+    expect(radarPaidGuard.quotes).toHaveLength(0);
   });
 });

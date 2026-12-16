@@ -712,4 +712,27 @@ describe('DocketPad Core Field UI Workflows & Offline SQLite Persistence', () =>
     expect(stripped[stripped.length - 1]).toBe(0xd9);
     expect(Buffer.from(stripped).includes(Buffer.from([0x12, 0xff, 0x00, 0x34]))).toBe(true);
   });
+
+  it('preserves APP2 (ICC color profile) and APP14 (Adobe color transform) while stripping APP1 EXIF/GPS', () => {
+    const soi = [0xff, 0xd8];
+    const app1Exif = [0xff, 0xe1, 0x00, 0x08, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00];
+    const app2Icc = [0xff, 0xe2, 0x00, 0x06, 0x49, 0x43, 0x43, 0x00];
+    const app14Adobe = [0xff, 0xee, 0x00, 0x05, 0x41, 0x64, 0x6f];
+    const eoi = [0xff, 0xd9];
+
+    const jpeg = new Uint8Array([
+      ...soi,
+      ...app1Exif,
+      ...app2Icc,
+      ...app14Adobe,
+      ...eoi,
+    ]);
+    expect(containsExifOrGpsSegment(jpeg)).toBe(true);
+
+    const stripped = stripJpegMetadataBytes(jpeg);
+    expect(containsExifOrGpsSegment(stripped)).toBe(false);
+    expect(Buffer.from(stripped).includes(Buffer.from(app2Icc))).toBe(true);
+    expect(Buffer.from(stripped).includes(Buffer.from(app14Adobe))).toBe(true);
+    expect(Buffer.from(stripped).includes(Buffer.from(app1Exif))).toBe(false);
+  });
 });

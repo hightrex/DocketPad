@@ -27,6 +27,7 @@ export interface AppLockAuthAdapter {
 export interface AppLockAuthResult {
   readonly unlocked: boolean;
   readonly errorMessage: string | null;
+  readonly deviceAuthUnavailable?: boolean;
 }
 
 export const DEFAULT_APP_LOCK_PROMPT = 'Unlock DocketPad Vault';
@@ -115,6 +116,7 @@ export async function authenticateForAppUnlock(
     if (!availability.supported) {
       return {
         unlocked: false,
+        deviceAuthUnavailable: true,
         errorMessage:
           availability.reason ??
           'Device authentication is not configured on this phone.',

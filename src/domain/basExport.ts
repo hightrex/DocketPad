@@ -522,6 +522,7 @@ export function buildBasSummaryCsv(input: BuildBasZipInput): BasSummaryReport {
 
   const expenseClaimedJobIds = new Set<string>();
   const deductedCreditNoteIds = new Set<string>();
+  const voidedInvoiceIds = new Set<string>();
   const rows: BasCsvRow[] = [];
 
   // Collect all non-draft invoices issued within [startMs, endMs]
@@ -530,6 +531,9 @@ export function buildBasSummaryCsv(input: BuildBasZipInput): BasSummaryReport {
   for (const job of input.jobs) {
     const docs = input.documentsByJobId[job.id] ?? [];
     for (const doc of docs) {
+      if (doc.doc_type === 'invoice' && doc.status === 'void') {
+        voidedInvoiceIds.add(doc.id);
+      }
       if (
         doc.doc_type === 'invoice' &&
         doc.status !== 'draft' &&
@@ -559,6 +563,14 @@ export function buildBasSummaryCsv(input: BuildBasZipInput): BasSummaryReport {
     const dateStr = formatIsoToDateString(doc.issued_at);
 
     if (doc.status === 'void') {
+      for (const other of jobDocs) {
+        if (
+          other.doc_type === 'credit_note' &&
+          other.related_document_id === doc.id
+        ) {
+          deductedCreditNoteIds.add(other.id);
+        }
+      }
       rows.push({
         invoiceNumber: doc.doc_number,
         date: dateStr,
@@ -600,9 +612,15 @@ export function buildBasSummaryCsv(input: BuildBasZipInput): BasSummaryReport {
         doc,
         input.lineItemsByJobId[doc.job_id] ?? []
       );
+      const docGstRegistered =
+        typeof doc.gst_registered === 'boolean'
+          ? doc.gst_registered
+          : doc.gst_cents > 0
+            ? true
+            : input.profile.gst_registered;
       const exp = computeJobSupplierExpenses(
         jobLines,
-        input.profile.gst_registered
+        docGstRegistered
       );
       expensesCents = exp.expensesGrossCents;
       gstPaidCents = exp.gstPaidCents;
@@ -627,7 +645,10 @@ export function buildBasSummaryCsv(input: BuildBasZipInput): BasSummaryReport {
       a.doc_number.localeCompare(b.doc_number)
   );
   for (const cn of periodStandaloneCreditNotes) {
-    if (deductedCreditNoteIds.has(cn.id)) {
+    if (
+      deductedCreditNoteIds.has(cn.id) ||
+      (cn.related_document_id && voidedInvoiceIds.has(cn.related_document_id))
+    ) {
       continue;
     }
     const job = jobById.get(cn.job_id);

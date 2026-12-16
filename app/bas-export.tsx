@@ -22,7 +22,6 @@ import type {
 } from '../src/db';
 import {
   buildBasSummaryCsv,
-  canUseBasZipExport,
   createSkippedBusinessProfile,
   formatCentsToDollars,
   getCurrentAustralianQuarter,
@@ -40,8 +39,7 @@ import {
 
 export default function BasExportScreen(): React.JSX.Element {
   const router = useRouter();
-  const { isReady, repositories, profile, entitlement } = useDocketPad();
-  const basZipAllowed = canUseBasZipExport(entitlement);
+  const { isReady, repositories, profile } = useDocketPad();
 
   const quarterPresets = useMemo(() => listAustralianQuarterPresets(), []);
   const initialQuarter: BasQuarterOption = useMemo(
@@ -262,10 +260,6 @@ export default function BasExportScreen(): React.JSX.Element {
   ]);
 
   const handleExportAndShareBasZip = async () => {
-    if (!basZipAllowed) {
-      router.push('/settings');
-      return;
-    }
     if (!repositories || !activePeriod.selection || exporting) {
       return;
     }
@@ -485,23 +479,12 @@ export default function BasExportScreen(): React.JSX.Element {
         )}
 
         <View style={styles.bottomCta}>
-          {!basZipAllowed ? (
-            <View style={styles.proGateNote}>
-              <Text style={styles.proGateText}>
-                You can preview your live BAS GST totals free anytime. 1-Tap Quarterly BAS ZIP Export requires DocketPad Pro (one-time unlock, no subscriptions).
-              </Text>
-            </View>
-          ) : null}
           <FieldButton
-            label={
-              basZipAllowed
-                ? '📦 1-TAP EXPORT & SHARE BAS ZIP'
-                : '🔒 UNLOCK PRO FOR 1-TAP BAS ZIP'
-            }
+            label="📦 1-TAP EXPORT & SHARE BAS ZIP"
             variant="primary"
             size="radar"
             loading={exporting}
-            disabled={basZipAllowed && (!activePeriod.selection || loading)}
+            disabled={!activePeriod.selection || loading}
             onPress={handleExportAndShareBasZip}
           />
         </View>

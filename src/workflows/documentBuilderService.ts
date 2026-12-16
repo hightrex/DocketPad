@@ -17,12 +17,8 @@ import {
   calculateDocumentTotals,
   calculatePaymentSummary,
   createSkippedBusinessProfile,
-  evaluateMonthlyInvoiceAllowance,
-  FREE_MONTHLY_ISSUED_INVOICE_LIMIT,
-  getCalendarMonthBounds,
   MAX_LENGTHS,
   parseQuickKitItems,
-  ProFeatureRequiredError,
   serializeQuickKitItems,
   sumActiveCreditsForInvoice,
   validateLineItemInput,
@@ -389,25 +385,6 @@ export async function issueDocumentForJob(
       throw new Error(`Job not found: ${params.jobId}`);
     }
 
-    if (params.docType === 'invoice' && params.entitlement) {
-      const bounds = getCalendarMonthBounds(params.nowIso);
-      const usedThisMonth = await txRepos.documents.countIssuedInvoicesInRange(
-        bounds.startIso,
-        bounds.endExclusiveIso
-      );
-      const allowance = evaluateMonthlyInvoiceAllowance({
-        entitlement: params.entitlement,
-        issuedInvoicesThisMonth: usedThisMonth,
-        nowIso: params.nowIso,
-      });
-      if (!allowance.allowed) {
-        throw new ProFeatureRequiredError(
-          'unlimited_invoices',
-          `Free tier includes up to ${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} issued invoices per calendar month (${allowance.usedCount}/${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} used in ${allowance.monthKey}). Unlock DocketPad Pro (one-time, no subscriptions) in Settings for unlimited invoices.`
-        );
-      }
-    }
-
     const items = await txRepos.lineItems.listByJobId(params.jobId);
     if (items.length === 0) {
       throw new FormValidationError(
@@ -502,25 +479,6 @@ export async function convertQuoteToInvoice(
       );
     }
 
-    if (params.entitlement) {
-      const bounds = getCalendarMonthBounds(params.nowIso);
-      const usedThisMonth = await txRepos.documents.countIssuedInvoicesInRange(
-        bounds.startIso,
-        bounds.endExclusiveIso
-      );
-      const allowance = evaluateMonthlyInvoiceAllowance({
-        entitlement: params.entitlement,
-        issuedInvoicesThisMonth: usedThisMonth,
-        nowIso: params.nowIso,
-      });
-      if (!allowance.allowed) {
-        throw new ProFeatureRequiredError(
-          'unlimited_invoices',
-          `Free tier includes up to ${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} issued invoices per calendar month (${allowance.usedCount}/${FREE_MONTHLY_ISSUED_INVOICE_LIMIT} used in ${allowance.monthKey}). Unlock DocketPad Pro (one-time, no subscriptions) in Settings for unlimited invoices.`
-        );
-      }
-    }
-
     const existingDocs = await txRepos.documents.listByJobId(quote.job_id);
     const alreadyConverted = existingDocs.find(
       (d) =>
@@ -536,10 +494,9 @@ export async function convertQuoteToInvoice(
 
     const profile = await ensureProfileInTx(txRepos);
     const currentJobLines = await txRepos.lineItems.listByJobId(quote.job_id);
+    const quoteSnapshotLines = parseDocumentLinesSnapshot(quote, []);
     const linesToBill =
-      currentJobLines.length > 0
-        ? currentJobLines
-        : parseDocumentLinesSnapshot(quote, []);
+      currentJobLines.length > 0 ? currentJobLines : quoteSnapshotLines;
 
     if (linesToBill.length === 0) {
       throw new FormValidationError(
@@ -547,6 +504,22 @@ export async function convertQuoteToInvoice(
         { lineItems: 'Quote has no line items.' }
       );
     }
+
+    const quoteLinesMatchCurrent =
+      quoteSnapshotLines.length === 0 ||
+      (quoteSnapshotLines.length === linesToBill.length &&
+        quoteSnapshotLines.every((ql, idx) => {
+          const cur = linesToBill[idx];
+          return (
+            cur !== undefined &&
+            ql.type === cur.type &&
+            ql.description === cur.description &&
+            ql.qty === cur.qty &&
+            ql.unit_price_cents === cur.unit_price_cents &&
+            ql.is_tax_inclusive === cur.is_tax_inclusive &&
+            ql.gst_applicable === cur.gst_applicable
+          );
+        }));
 
     const totals = calculateDocumentTotals({
       lines: linesToBill,
@@ -572,7 +545,12 @@ export async function convertQuoteToInvoice(
       gst_cents: totals.gst_cents,
       total_cents: totals.total_cents,
       amount_paid_cents: 0,
-      signature_path: params.signaturePath ?? quote.signature_path,
+      signature_path:
+        params.signaturePath !== undefined
+          ? params.signaturePath
+          : quoteLinesMatchCurrent
+            ? quote.signature_path
+            : null,
       issued_at: params.nowIso,
       paid_at: null,
       related_document_id: quote.id,
@@ -731,6 +709,26 @@ export async function voidIssuedDocument(
         `${doc.doc_number} is already voided.`
       );
     }
+    if (doc.doc_type === 'invoice') {
+      if (doc.amount_paid_cents > 0) {
+        throw new AuditTrailViolationError(
+          'Cannot void an invoice with recorded payments. Issue a credit note instead.'
+        );
+      }
+      const preVoidJobDocs = await txRepos.documents.listByJobId(doc.job_id);
+      const hasActiveCreditNote = preVoidJobDocs.some(
+        (d) =>
+          d.doc_type === 'credit_note' &&
+          d.status !== 'void' &&
+          d.status !== 'draft' &&
+          d.related_document_id === doc.id
+      );
+      if (hasActiveCreditNote) {
+        throw new AuditTrailViolationError(
+          'Cannot void an invoice that has an active linked credit note.'
+        );
+      }
+    }
 
     await txRepos.documents.update(doc.id, {
       status: 'void',
@@ -869,12 +867,27 @@ export async function issueCreditNoteForInvoice(
     );
     const invoiceHadGst = remainingCreditableGstCents > 0;
 
-    if (targetTotal === invoice.total_cents) {
-      subtotalCents = invoice.subtotal_cents;
-      gstCents = invoice.gst_cents;
-      totalCents = invoice.total_cents;
-      const fallbackLines = await txRepos.lineItems.listByJobId(invoice.job_id);
-      snapshotLines = parseDocumentLinesSnapshot(invoice, fallbackLines);
+    if (targetTotal === maxCreditableCents) {
+      totalCents = maxCreditableCents;
+      gstCents = remainingCreditableGstCents;
+      subtotalCents = totalCents - gstCents;
+      if (targetTotal === invoice.total_cents) {
+        const fallbackLines = await txRepos.lineItems.listByJobId(invoice.job_id);
+        snapshotLines = parseDocumentLinesSnapshot(invoice, fallbackLines);
+      } else {
+        const finalCreditLine: LineItem = {
+          id: params.generateId(),
+          job_id: invoice.job_id,
+          type: 'allowance',
+          description: `Credit Note Adjustment (${invoice.doc_number}): ${reasonValidation.value}`,
+          qty: 1,
+          unit_price_cents: totalCents,
+          is_tax_inclusive: true,
+          gst_applicable: gstCents > 0,
+          cost_price_cents: null,
+        };
+        snapshotLines = [finalCreditLine];
+      }
     } else {
       const creditLine: LineItem = {
         id: params.generateId(),

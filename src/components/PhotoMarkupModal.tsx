@@ -313,7 +313,7 @@ export function PhotoMarkupModal({
             variant="primary"
             size="large"
             loading={saving}
-            disabled={shapes.length === 0}
+            disabled={shapes.length === 0 || imageAspectRatio === null}
             onPress={handleSave}
             style={styles.footerBtnWide}
           />

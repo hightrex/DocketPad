@@ -21,18 +21,10 @@ import {
   canUseQuickKits,
   canUseTradePack,
   canViewOrReexportExistingInvoicePdf,
-  createEntitlementService,
-  DEFAULT_FREE_ENTITLEMENT,
-  DOCKETPAD_PRO_PRODUCT_ID,
   evaluateMonthlyInvoiceAllowance,
-  FREE_MONTHLY_ISSUED_INVOICE_LIMIT,
-  ProFeatureRequiredError,
-  resolveEntitlementState,
-  type BillingStoreAdapter,
-  type EntitlementStorageAdapter,
-  type EntitlementTier,
-  type StoredEntitlementRecord,
+  FULL_ACCESS_ENTITLEMENT,
 } from '../../domain';
+import { base64ToBytes, bytesToBase64 } from '../../media/jpegExifStripper';
 import { buildAtoDocumentHtml, generateDocumentPdf } from '../../pdf';
 import {
   addLineItemToJob,
@@ -614,7 +606,7 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
     });
   });
 
-  describe('4. Free vs. Pro Monthly Invoice Limit, Feature Gates & Data Sovereignty', () => {
+  describe('4. Full Free Access (No Paid Mode / Paywalls) & Data Sovereignty', () => {
     let tempDir = '';
 
     beforeEach(() => {
@@ -627,33 +619,27 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
       }
     });
 
-    it('enforces 5 issued invoices per calendar month on Free, unlimited on Pro, and preserves quotes + reading/exporting + backups', async () => {
-      expect(FREE_MONTHLY_ISSUED_INVOICE_LIMIT).toBe(5);
-
-      // Pure evaluation check
-      const dec5 = evaluateMonthlyInvoiceAllowance({
-        entitlement: DEFAULT_FREE_ENTITLEMENT,
-        issuedInvoicesThisMonth: 5,
+    it('allows unlimited invoices, custom logo, Quick Kits, all Trade Packs, BAS ZIP, and backups with zero paywalls', async () => {
+      const dec50 = evaluateMonthlyInvoiceAllowance({
+        issuedInvoicesThisMonth: 50,
         nowIso: '2026-12-08T10:00:00.000Z',
       });
-      expect(dec5.allowed).toBe(false);
-      expect(dec5.remainingCount).toBe(0);
+      expect(dec50.allowed).toBe(true);
+      expect(dec50.limit).toBeNull();
+      expect(dec50.remainingCount).toBeNull();
 
-      // Feature gates & Data Sovereignty checks
-      expect(canUseCustomLogo(DEFAULT_FREE_ENTITLEMENT)).toBe(false);
-      expect(canUseQuickKits(DEFAULT_FREE_ENTITLEMENT)).toBe(false);
-      expect(canUseTradePack(DEFAULT_FREE_ENTITLEMENT, 'general')).toBe(true);
-      expect(canUseTradePack(DEFAULT_FREE_ENTITLEMENT, 'sparky')).toBe(false);
-      expect(canUseBasZipExport(DEFAULT_FREE_ENTITLEMENT)).toBe(false);
+      expect(canUseCustomLogo(FULL_ACCESS_ENTITLEMENT)).toBe(true);
+      expect(canUseQuickKits(FULL_ACCESS_ENTITLEMENT)).toBe(true);
+      expect(canUseTradePack(FULL_ACCESS_ENTITLEMENT, 'general')).toBe(true);
+      expect(canUseTradePack(FULL_ACCESS_ENTITLEMENT, 'sparky')).toBe(true);
+      expect(canUseTradePack(FULL_ACCESS_ENTITLEMENT, 'mechanic')).toBe(true);
+      expect(canUseTradePack(FULL_ACCESS_ENTITLEMENT, 'rigger')).toBe(true);
+      expect(canUseBasZipExport(FULL_ACCESS_ENTITLEMENT)).toBe(true);
+      expect(canReadExistingRecords(FULL_ACCESS_ENTITLEMENT)).toBe(true);
+      expect(canViewOrReexportExistingInvoicePdf(FULL_ACCESS_ENTITLEMENT)).toBe(true);
+      expect(canExportEncryptedBackup(FULL_ACCESS_ENTITLEMENT)).toBe(true);
+      expect(canRestoreEncryptedBackup(FULL_ACCESS_ENTITLEMENT)).toBe(true);
 
-      expect(canReadExistingRecords(DEFAULT_FREE_ENTITLEMENT)).toBe(true);
-      expect(canViewOrReexportExistingInvoicePdf(DEFAULT_FREE_ENTITLEMENT)).toBe(
-        true
-      );
-      expect(canExportEncryptedBackup(DEFAULT_FREE_ENTITLEMENT)).toBe(true);
-      expect(canRestoreEncryptedBackup(DEFAULT_FREE_ENTITLEMENT)).toBe(true);
-
-      // Full SQLite workflow check: issue 5 invoices in Dec 2026 -> 6th blocked -> quote still allowed -> next month allowed -> Pro allowed
       const dbPath = path.join(tempDir, 'docketpad.db');
       const executor = createNodeSqliteExecutor(dbPath);
       await bootstrapEncryptedConnection(executor, 'd2'.repeat(32));
@@ -663,7 +649,7 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
         name: 'Free Tradie Co',
         abn: '51824753556',
         gst_registered: true,
-        trade_pack: 'general',
+        trade_pack: 'sparky',
         licence_no: null,
         payid: null,
         bsb: null,
@@ -687,11 +673,13 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
         generateId: nextId,
       });
 
-      const createJobWithLine = async (iso: string) => {
+      // Issue 7 invoices in the same month without any limit
+      let lastDocId = '';
+      for (let i = 0; i < 7; i += 1) {
         const { job } = await ensureJobPersistedWithClient(executor, repos, {
           existingJobId: null,
           existingClientId: client.id,
-          nowIso: iso,
+          nowIso: `2026-12-0${i + 1}T10:00:00.000Z`,
           generateId: nextId,
         });
         await addLineItemToJob(executor, repos, {
@@ -704,92 +692,22 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
             is_tax_inclusive: true,
             gst_applicable: true,
           },
-          nowIso: iso,
+          nowIso: `2026-12-0${i + 1}T10:05:00.000Z`,
           generateId: nextId,
         });
-        return job;
-      };
-
-      // Issue 5 invoices in Dec 2026
-      for (let i = 0; i < 5; i += 1) {
-        const job = await createJobWithLine(`2026-12-0${i + 1}T10:00:00.000Z`);
-        await issueDocumentForJob(executor, repos, {
+        const inv = await issueDocumentForJob(executor, repos, {
           jobId: job.id,
           docType: 'invoice',
           nowIso: `2026-12-0${i + 1}T11:00:00.000Z`,
           generateId: nextId,
-          entitlement: DEFAULT_FREE_ENTITLEMENT,
         });
+        lastDocId = inv.document.id;
       }
+      const lastDoc = await repos.documents.getById(lastDocId);
+      expect(lastDoc?.doc_number).toBe('INV-0007');
 
-      // 6th invoice in Dec 2026 must fail with ProFeatureRequiredError
-      const job6 = await createJobWithLine('2026-12-08T10:00:00.000Z');
-      await expect(
-        issueDocumentForJob(executor, repos, {
-          jobId: job6.id,
-          docType: 'invoice',
-          nowIso: '2026-12-08T11:00:00.000Z',
-          generateId: nextId,
-          entitlement: DEFAULT_FREE_ENTITLEMENT,
-        })
-      ).rejects.toThrow(ProFeatureRequiredError);
-
-      // Unlimited Quotes still work on Free tier, but Quote -> Invoice conversion respects the 5/month limit
-      const quoteRes = await issueDocumentForJob(executor, repos, {
-        jobId: job6.id,
-        docType: 'quote',
-        nowIso: '2026-12-08T11:05:00.000Z',
-        generateId: nextId,
-        entitlement: DEFAULT_FREE_ENTITLEMENT,
-      });
-      expect(quoteRes.document.doc_type).toBe('quote');
-
-      await expect(
-        convertQuoteToInvoice(executor, repos, {
-          quoteId: quoteRes.document.id,
-          nowIso: '2026-12-08T11:10:00.000Z',
-          generateId: nextId,
-          entitlement: DEFAULT_FREE_ENTITLEMENT,
-        })
-      ).rejects.toThrow(ProFeatureRequiredError);
-
-      // Next calendar month (Jan 2027) resets Free allowance
-      const janRes = await convertQuoteToInvoice(executor, repos, {
-        quoteId: quoteRes.document.id,
-        nowIso: '2027-01-02T09:00:00.000Z',
-        generateId: nextId,
-        entitlement: DEFAULT_FREE_ENTITLEMENT,
-      });
-      expect(janRes.invoice.doc_type).toBe('invoice');
-
-      // Pro tier allows unlimited invoices in the same month
-      const proEntitlement = resolveEntitlementState(
-        {
-          tier: 'pro',
-          productId: DOCKETPAD_PRO_PRODUCT_ID,
-          purchasedAtIso: '2026-12-08T00:00:00.000Z',
-          transactionId: 'tx-pro-1',
-        },
-        null,
-        false
-      );
-      expect(canUseCustomLogo(proEntitlement)).toBe(true);
-      expect(canUseQuickKits(proEntitlement)).toBe(true);
-      expect(canUseTradePack(proEntitlement, 'sparky')).toBe(true);
-      expect(canUseBasZipExport(proEntitlement)).toBe(true);
-
-      const job7 = await createJobWithLine('2026-12-08T12:00:00.000Z');
-      const proInv = await issueDocumentForJob(executor, repos, {
-        jobId: job7.id,
-        docType: 'invoice',
-        nowIso: '2026-12-08T12:05:00.000Z',
-        generateId: nextId,
-        entitlement: proEntitlement,
-      });
-      expect(proInv.document.doc_number).toBe('INV-0008');
-
-      // Free PDF has subtle footer line and NO ugly watermark + suppresses logo; Pro PDF renders custom logo
-      const freeHtml = buildAtoDocumentHtml({
+      // Custom logo renders cleanly without Pro gate
+      const htmlWithLogo = buildAtoDocumentHtml({
         profile: {
           name: 'Free Tradie Co',
           abn: '51824753556',
@@ -800,119 +718,32 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
           bsb: null,
           acc: null,
           logo_path: null,
-          next_invoice_num: 2,
+          next_invoice_num: 8,
           default_markup_pct: 20,
           biometric_lock_enabled: false,
         },
         client,
-        document: proInv.document,
+        document: lastDoc!,
         lines: [],
         notes: null,
         approvedPhotos: [],
         logoDataUri:
           'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
-        isPro: false,
       });
-      expect(freeHtml).toContain('Generated offline on device with DocketPad (Free)');
-      expect(freeHtml).not.toContain('class="logo-img"');
-      expect(freeHtml.toLowerCase()).not.toContain('watermark');
-
-      // Free user can still re-export an existing invoice PDF cleanly
-      const cacheRoot = path.join(tempDir, 'pdf_cache');
-      fs.mkdirSync(cacheRoot, { recursive: true });
-      const pdfRes = await generateDocumentPdf(
-        {
-          profile: {
-            name: 'Free Tradie Co',
-            abn: '51824753556',
-            gst_registered: true,
-            trade_pack: 'general',
-            licence_no: null,
-            payid: null,
-            bsb: null,
-            acc: null,
-            logo_path: null,
-            next_invoice_num: 2,
-            default_markup_pct: 20,
-            biometric_lock_enabled: false,
-          },
-          client,
-          document: proInv.document,
-          lines: [],
-          notes: null,
-          photos: [],
-          isPro: false,
-        },
-        {
-          documentDirectory: `file://${tempDir}/`,
-          exportCacheFs: createDiskExportCacheFs(`file://${cacheRoot}/`),
-          generateToken: () => 'freeexp',
-          readFileAsBase64: async () => '',
-          printHtmlToPdfFile: async () => {
-            const p = path.join(cacheRoot, 'tmp_render.pdf');
-            fs.writeFileSync(p, '%PDF-1.4\n');
-            return { uri: `file://${p}` };
-          },
-          moveFile: async (fromUri, toUri) => {
-            fs.mkdirSync(path.dirname(toFsPath(toUri)), { recursive: true });
-            fs.renameSync(toFsPath(fromUri), toFsPath(toUri));
-          },
-          deleteFileIdempotent: async (uri) => {
-            fs.rmSync(toFsPath(uri), { force: true });
-          },
-        }
-      );
-      expect(fs.existsSync(toFsPath(pdfRes.fileUri))).toBe(true);
+      expect(htmlWithLogo).toContain('class="logo-img"');
+      expect(htmlWithLogo).toContain('Generated offline on device by DocketPad');
 
       await executor.closeAsync();
     });
 
-    it('supports __DEV__ toggle for testing Free/Pro while ignoring devOverride in production', async () => {
-      let stored: StoredEntitlementRecord | null = null;
-      let devOverride: EntitlementTier | null = null;
-
-      const storage: EntitlementStorageAdapter = {
-        readStoredEntitlement: async () => stored,
-        writeStoredEntitlement: async (rec) => {
-          stored = rec;
-        },
-        readDevOverride: async () => devOverride,
-        writeDevOverride: async (tier) => {
-          devOverride = tier;
-        },
-      };
-
-      const billing: BillingStoreAdapter = {
-        providerName: 'mock-iap',
-        purchaseOneTimePro: async (productId) => ({
-          purchased: true,
-          productId,
-          transactionId: 'iap-123',
-          purchasedAtIso: '2026-12-08T00:00:00.000Z',
-        }),
-        restoreOneTimePro: async (productId) => ({
-          purchased: false,
-          productId,
-          transactionId: null,
-          purchasedAtIso: null,
-        }),
-      };
-
-      const devService = createEntitlementService(storage, billing, true);
-      expect((await devService.getState()).isPro).toBe(false);
-      expect((await devService.setDevOverride('pro')).isPro).toBe(true);
-      expect((await devService.setDevOverride('free')).isPro).toBe(false);
-
-      // Production service strictly ignores devOverride and rejects setDevOverride
-      const prodService = createEntitlementService(storage, billing, false);
-      await devService.setDevOverride('pro');
-      expect((await prodService.getState()).isPro).toBe(false);
-      await expect(prodService.setDevOverride('pro')).rejects.toThrow(/__DEV__/);
-
-      // Real one-time purchase persists Pro in production
-      const bought = await prodService.purchasePro();
-      expect(bought.isPro).toBe(true);
-      expect(bought.source).toBe('store_purchase');
+    it('round-trips multi-block binary payloads cleanly via chunked bytesToBase64 / base64ToBytes', () => {
+      const large = new Uint8Array(16_385);
+      for (let i = 0; i < large.length; i += 1) {
+        large[i] = (i * 37 + 11) & 0xff;
+      }
+      const b64 = bytesToBase64(large);
+      const decoded = base64ToBytes(b64);
+      expect(Buffer.from(decoded).equals(Buffer.from(large))).toBe(true);
     });
   });
 
@@ -943,6 +774,17 @@ describe('DocketPad Security, Portable Backup, App Lock, Monetization & OWASP MA
       const res = await authenticateForAppUnlock(adapter);
       expect(res.unlocked).toBe(true);
       expect(capturedDisableFallback).toBe(false);
+
+      // When a device has no biometrics and no OS PIN/passcode, authenticateForAppUnlock flags deviceAuthUnavailable
+      const unconfiguredAdapter: AppLockAuthAdapter = {
+        hasHardwareAsync: async () => false,
+        isEnrolledAsync: async () => false,
+        getEnrolledLevelAsync: async () => 0,
+        authenticateAsync: async () => ({ success: false }),
+      };
+      const unconfiguredRes = await authenticateForAppUnlock(unconfiguredAdapter);
+      expect(unconfiguredRes.unlocked).toBe(false);
+      expect(unconfiguredRes.deviceAuthUnavailable).toBe(true);
     });
 
     it('passes static OWASP MASVS scan across src/ and app/ (no network calls, no raw console PII, no unparameterized SQL, no unguarded file:/// in PDF)', () => {

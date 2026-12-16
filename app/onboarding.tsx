@@ -17,7 +17,8 @@ import {
   FieldToggleRow,
 } from '../src/components';
 import type { TradePack } from '../src/db';
-import { canUseTradePack, MAX_LENGTHS } from '../src/domain';
+import { MAX_LENGTHS } from '../src/domain';
+import { checkExpoAppLockAvailability } from '../src/security/expoAppLock';
 import { useDocketPad } from '../src/state/DocketPadContext';
 import { ERGONOMICS, FIELD_COLORS } from '../src/theme/tokens';
 import { FormValidationError } from '../src/workflows/jobWorkspaceService';
@@ -37,8 +38,7 @@ const TRADE_PACK_OPTIONS: readonly TradePackOption[] = [
 
 export default function OnboardingScreen(): React.JSX.Element {
   const router = useRouter();
-  const { profile, entitlement, saveProfile, skipOnboarding } = useDocketPad();
-  const [tradePackNotice, setTradePackNotice] = useState<string | null>(null);
+  const { profile, saveProfile, skipOnboarding } = useDocketPad();
 
   const [name, setName] = useState(profile?.name ?? '');
   const [abn, setAbn] = useState(profile?.abn ?? '');
@@ -79,6 +79,31 @@ export default function OnboardingScreen(): React.JSX.Element {
     TRADE_PACK_OPTIONS.find((item) => item.id === tradePack) ??
     TRADE_PACK_OPTIONS[3];
 
+  const handleToggleBiometricLock = async (nextEnabled: boolean) => {
+    setErrors((prev) => {
+      if (!prev.biometric) {
+        return prev;
+      }
+      const { biometric: _removed, ...rest } = prev;
+      return rest;
+    });
+    if (!nextEnabled) {
+      setBiometricLockEnabled(false);
+      return;
+    }
+    const avail = await checkExpoAppLockAvailability();
+    if (!avail.supported) {
+      setErrors((prev) => ({
+        ...prev,
+        biometric:
+          avail.reason ??
+          'Enable Face ID, Touch ID, or a device PIN in OS Settings before enabling App Lock.',
+      }));
+      setBiometricLockEnabled(false);
+      return;
+    }
+    setBiometricLockEnabled(true);
+  };
   const navigateHomeOrBack = () => {
     if (profile !== null && router.canGoBack()) {
       router.back();
@@ -184,28 +209,15 @@ export default function OnboardingScreen(): React.JSX.Element {
           <View style={styles.tradeGrid}>
             {TRADE_PACK_OPTIONS.map((option) => {
               const selected = tradePack === option.id;
-              const unlocked =
-                canUseTradePack(entitlement, option.id) ||
-                profile?.trade_pack === option.id;
               return (
                 <Pressable
                   key={option.id}
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
-                  onPress={() => {
-                    if (!unlocked) {
-                      setTradePackNotice(
-                        `${option.label} Trade Pack is included in DocketPad Pro (one-time unlock in Settings). General Trade Pack is always free.`
-                      );
-                      return;
-                    }
-                    setTradePackNotice(null);
-                    setTradePack(option.id);
-                  }}
+                  onPress={() => setTradePack(option.id)}
                   style={({ pressed }) => [
                     styles.tradeCard,
                     selected && styles.tradeCardSelected,
-                    !unlocked && styles.tradeCardLocked,
                     pressed && styles.pressed,
                   ]}
                 >
@@ -216,7 +228,6 @@ export default function OnboardingScreen(): React.JSX.Element {
                     ]}
                   >
                     {option.label.toUpperCase()}
-                    {!unlocked ? ' • PRO' : ''}
                   </Text>
                   <Text
                     style={[
@@ -230,17 +241,6 @@ export default function OnboardingScreen(): React.JSX.Element {
               );
             })}
           </View>
-          {tradePackNotice ? (
-            <View style={styles.proNoticeBox}>
-              <Text style={styles.proNoticeText}>{tradePackNotice}</Text>
-              <FieldButton
-                label="UNLOCK PRO IN SETTINGS"
-                variant="outline"
-                onPress={() => router.push('/settings')}
-                style={styles.proNoticeBtn}
-              />
-            </View>
-          ) : null}
 
           <FieldTextInput
             label="Business Name"
@@ -325,13 +325,18 @@ export default function OnboardingScreen(): React.JSX.Element {
           </View>
 
           <FieldToggleRow
-            label="App-Switcher Privacy Lock"
-            description="Blurs or blocks OS task-switcher snapshots & screen capture"
+            label="Biometric App Lock & Privacy Guard"
+            description="Require Face ID, Touch ID, or device PIN on launch/resume + hide app-switcher snapshots"
             value={biometricLockEnabled}
-            onValueChange={setBiometricLockEnabled}
+            onValueChange={(val) => {
+              handleToggleBiometricLock(val).catch(() => undefined);
+            }}
             yesLabel="ON"
             noLabel="OFF"
           />
+          {errors.biometric ? (
+            <Text style={styles.formError}>{errors.biometric}</Text>
+          ) : null}
 
           {errors.form ? (
             <Text style={styles.formError}>{errors.form}</Text>

@@ -27,7 +27,7 @@ import { DocketPadProvider, useDocketPad } from '../src/state/DocketPadContext';
 import { FIELD_COLORS } from '../src/theme/tokens';
 
 function RootNavigator(): React.JSX.Element {
-  const { isReady, error, profile } = useDocketPad();
+  const { isReady, error, profile, repositories, refreshProfile } = useDocketPad();
   const router = useRouter();
   const segments = useSegments();
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState);
@@ -36,6 +36,9 @@ function RootNavigator(): React.JSX.Element {
   const [unlocking, setUnlocking] = useState(false);
 
   const prevAppStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const wasBackgroundedRef = useRef(false);
+  const isLockedRef = useRef(false);
+  isLockedRef.current = isLocked;
   const unlockingRef = useRef(false);
   const coldStartLockCheckedRef = useRef(false);
 
@@ -53,6 +56,17 @@ function RootNavigator(): React.JSX.Element {
       if (result.unlocked) {
         setIsLocked(false);
         setUnlockError(null);
+      } else if (result.deviceAuthUnavailable) {
+        // Prevent permanent lockout if a backup with biometric_lock_enabled=true is restored
+        // onto a device with no OS passcode/biometrics, or if OS passcode was later removed.
+        setIsLocked(false);
+        setUnlockError(null);
+        if (repositories && profile?.biometric_lock_enabled) {
+          repositories.businessProfile
+            .upsert({ ...profile, biometric_lock_enabled: false })
+            .then(() => refreshProfile())
+            .catch(() => undefined);
+        }
       } else {
         setIsLocked(true);
         setUnlockError(result.errorMessage);
@@ -61,7 +75,7 @@ function RootNavigator(): React.JSX.Element {
       unlockingRef.current = false;
       setUnlocking(false);
     }
-  }, []);
+  }, [repositories, profile, refreshProfile]);
 
   // App-Switcher Privacy Guard: iOS app-switcher protection / screen capture block & Android FLAG_SECURE.
   useEffect(() => {
@@ -110,6 +124,7 @@ function RootNavigator(): React.JSX.Element {
       setAppState(nextState);
 
       if (nextState === 'background') {
+        wasBackgroundedRef.current = true;
         checkpointEncryptedDatabase().catch(() => {
           logger.warn('Failed to checkpoint encrypted DB on background');
         });
@@ -118,16 +133,25 @@ function RootNavigator(): React.JSX.Element {
         });
       }
 
-      if (shouldLockOnAppStateChange(prevState, nextState, privacyEnabled)) {
+      const effectivePrevState =
+        nextState === 'active' && wasBackgroundedRef.current
+          ? 'background'
+          : prevState;
+      if (nextState === 'active') {
+        wasBackgroundedRef.current = false;
+      }
+
+      if (shouldLockOnAppStateChange(effectivePrevState, nextState, privacyEnabled)) {
+        isLockedRef.current = true;
         setIsLocked(true);
         setUnlockError(null);
       }
 
       if (
         shouldPromptBiometricOnResume(
-          prevState,
+          effectivePrevState,
           nextState,
-          true,
+          isLockedRef.current,
           privacyEnabled
         )
       ) {

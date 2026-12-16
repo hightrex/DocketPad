@@ -55,10 +55,10 @@ export default function TermsAndAtoScreen(): React.JSX.Element {
 
         <View style={styles.card}>
           <Text style={styles.heading}>
-            3. Data Sovereignty &amp; One-Time Pro Unlock
+            3. Data Sovereignty &amp; 100% Free Full Access
           </Text>
           <Text style={styles.body}>
-            You always own your records. Free-tier users are never locked out of reading, viewing, or exporting their existing jobs, issued invoices, or encrypted <Text style={styles.bold}>.dpbak</Text> backups. DocketPad Pro is a single one-time unlock with zero recurring subscriptions.
+            You always own your records. Every feature—including unlimited invoices, custom business logos, Quick Kits, Trade Packs, BAS ZIP exports, and encrypted <Text style={styles.bold}>.dpbak</Text> backups—is completely free with zero subscriptions or paywalls.
           </Text>
         </View>
 

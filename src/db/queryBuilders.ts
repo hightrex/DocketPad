@@ -548,6 +548,7 @@ const SQL_COUNT_ISSUED_INVOICES_IN_RANGE = `SELECT COUNT(*) AS count
 FROM documents
 WHERE doc_type = ?
   AND status <> ?
+  AND status <> ?
   AND issued_at >= ?
   AND issued_at < ?;`;
 
@@ -686,6 +687,7 @@ export const documentQueries = {
     return buildParameterizedQuery(SQL_COUNT_ISSUED_INVOICES_IN_RANGE, [
       'invoice',
       'draft',
+      'void',
       startIso,
       endExclusiveIso,
     ]);

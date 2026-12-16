@@ -316,7 +316,14 @@ export function SignatureKioskModal({
         signerName: cleanSigner,
       };
 
-      await onCompleteSignature(payload);
+      try {
+        await onCompleteSignature(payload);
+      } catch (persistErr) {
+        await expoSignatureSandboxRuntime
+          .deleteFileIdempotent(saved.signaturePath)
+          .catch(() => undefined);
+        throw persistErr;
+      }
       signedLockRef.current = true;
       setSignedResult(payload);
     } catch (err) {

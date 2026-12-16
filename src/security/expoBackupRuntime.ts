@@ -41,7 +41,7 @@ function toFsFileUri(rawPathOrUri: string): string {
   ) {
     return rawPathOrUri;
   }
-  return `file://${rawPathOrUri}`;
+  return `file://${encodeURI(rawPathOrUri)}`;
 }
 
 function toNativePath(fileUri: string): string {
@@ -208,8 +208,6 @@ export async function exportAndShareEncryptedBackup(
     expoBackupRuntime
   );
 
-  await setLastBackupTimestampAsync(result.createdAtIso);
-
   const available = await Sharing.isAvailableAsync();
   if (!available) {
     throw new Error('Native OS file sharing is unavailable on this device.');
@@ -221,6 +219,8 @@ export async function exportAndShareEncryptedBackup(
     UTI: 'public.data',
     dialogTitle: `Save ${result.filename} to iCloud / Google Drive`,
   });
+
+  await setLastBackupTimestampAsync(result.createdAtIso);
 
   return result;
 }

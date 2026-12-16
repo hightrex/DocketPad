@@ -37,11 +37,11 @@ export const expoSignatureSandboxRuntime: SignatureSandboxRuntime = {
 
 export const expoBiometricUnlockAdapter: BiometricUnlockAdapter = {
   async isAvailableAsync(): Promise<boolean> {
-    const [hasHardware, isEnrolled] = await Promise.all([
-      LocalAuthentication.hasHardwareAsync(),
+    const [isEnrolled, enrolledLevel] = await Promise.all([
       LocalAuthentication.isEnrolledAsync(),
+      LocalAuthentication.getEnrolledLevelAsync(),
     ]);
-    return hasHardware && isEnrolled;
+    return isEnrolled || enrolledLevel > 0;
   },
 
   async authenticateAsync(promptMessage: string): Promise<boolean> {

@@ -1,6 +1,7 @@
 import * as SQLite from 'expo-sqlite';
 
 import { parseJobTradeMeta, serializeJobTradeMeta } from '../domain/tradePacks';
+import { resolveSandboxedMediaPath } from '../media/photoSandbox';
 import { getOrCreateDatabaseKey } from '../security/dbKey';
 import { buildRawHexRekeyPragma } from '../security/keyValidator';
 import { bootstrapEncryptedConnection, checkpointDatabaseWal } from './bootstrap';
@@ -91,6 +92,7 @@ export interface EncryptedDatabaseHandle {
 }
 
 let activeHandlePromise: Promise<EncryptedDatabaseHandle> | null = null;
+let closingHandlePromise: Promise<void> | null = null;
 
 /**
  * Opens and initializes the SQLCipher-encrypted DocketPad database singleton.
@@ -100,6 +102,9 @@ let activeHandlePromise: Promise<EncryptedDatabaseHandle> | null = null;
  * - Applies atomic versioned migrations via `PRAGMA user_version`.
  */
 export async function getEncryptedDatabase(): Promise<EncryptedDatabaseHandle> {
+  if (closingHandlePromise !== null) {
+    await closingHandlePromise;
+  }
   if (activeHandlePromise !== null) {
     return activeHandlePromise;
   }
@@ -146,17 +151,31 @@ export async function checkpointEncryptedDatabase(): Promise<void> {
  * Checkpoints/truncates the WAL file, closes the active database connection, and resets the singleton handle.
  */
 export async function closeEncryptedDatabase(): Promise<void> {
+  if (closingHandlePromise !== null) {
+    await closingHandlePromise;
+    return;
+  }
   if (activeHandlePromise === null) {
     return;
   }
-  const handle = await activeHandlePromise;
-  activeHandlePromise = null;
-  try {
-    await handle.checkpointAsync();
-  } catch {
-    // Proceed to close connection even if checkpoint encounters a busy reader.
-  }
-  await handle.executor.closeAsync();
+  const pendingOpen = activeHandlePromise;
+  closingHandlePromise = (async () => {
+    try {
+      const handle = await pendingOpen;
+      activeHandlePromise = null;
+      try {
+        await handle.checkpointAsync();
+      } catch {
+        // Proceed to close connection even if checkpoint encounters a busy reader.
+      }
+      await handle.executor.closeAsync();
+    } catch {
+      activeHandlePromise = null;
+    } finally {
+      closingHandlePromise = null;
+    }
+  })();
+  await closingHandlePromise;
 }
 
 /**
@@ -173,29 +192,6 @@ export function getEncryptedDatabasePath(): string {
   return baseDir.length > 0 ? `${baseDir}/${DATABASE_FILENAME}` : DATABASE_FILENAME;
 }
 
-function rebaseSandboxedMediaPath(
-  storedPath: string | null | undefined,
-  normalizedDocRoot: string
-): string | null {
-  if (!storedPath || storedPath.trim().length === 0) {
-    return null;
-  }
-  const marker = '/docketpad_media/';
-  const markerIdx = storedPath.indexOf(marker);
-  if (markerIdx === -1) {
-    return storedPath;
-  }
-  const relativePart = storedPath.slice(markerIdx + 1);
-  if (
-    relativePart.includes('..') ||
-    relativePart.includes('\\') ||
-    /[\u0000-\u001F\u007F]/.test(relativePart)
-  ) {
-    return storedPath;
-  }
-  return `${normalizedDocRoot}${relativePart}`;
-}
-
 async function rebaseRestoredMediaPaths(
   repos: DocketPadRepositories,
   documentDirectory: string
@@ -206,7 +202,7 @@ async function rebaseRestoredMediaPaths(
 
   const profile = await repos.businessProfile.get();
   if (profile?.logo_path) {
-    const rebasedLogo = rebaseSandboxedMediaPath(
+    const rebasedLogo = resolveSandboxedMediaPath(
       profile.logo_path,
       normalizedDocRoot
     );
@@ -224,7 +220,7 @@ async function rebaseRestoredMediaPaths(
     for (const job of jobs) {
       const photos = await repos.photos.listByJobId(job.id);
       for (const photo of photos) {
-        const rebased = rebaseSandboxedMediaPath(
+        const rebased = resolveSandboxedMediaPath(
           photo.file_path,
           normalizedDocRoot
         );
@@ -238,7 +234,7 @@ async function rebaseRestoredMediaPaths(
         let updatedMeta = meta;
         let metaChanged = false;
         if (meta.quote_approval?.signature_path) {
-          const rebasedSig = rebaseSandboxedMediaPath(
+          const rebasedSig = resolveSandboxedMediaPath(
             meta.quote_approval.signature_path,
             normalizedDocRoot
           );
@@ -254,7 +250,7 @@ async function rebaseRestoredMediaPaths(
           }
         }
         if (meta.rigger?.supervisor_signature_path) {
-          const rebasedSup = rebaseSandboxedMediaPath(
+          const rebasedSup = resolveSandboxedMediaPath(
             meta.rigger.supervisor_signature_path,
             normalizedDocRoot
           );
@@ -282,7 +278,7 @@ async function rebaseRestoredMediaPaths(
         if (!doc.signature_path) {
           continue;
         }
-        const rebasedDocSig = rebaseSandboxedMediaPath(
+        const rebasedDocSig = resolveSandboxedMediaPath(
           doc.signature_path,
           normalizedDocRoot
         );

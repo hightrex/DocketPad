@@ -65,14 +65,37 @@ export const expoExportCacheFileSystem: ExportCacheFileSystem = {
 export async function purgeExpoExportCache(
   trigger: ExportCachePurgeTrigger
 ): Promise<PurgeExportCacheResult> {
-  if (trigger === 'background') {
-    return purgeExportCache(expoExportCacheFileSystem, {
-      minAgeMs: 0,
-      respectActiveShareGrace: true,
-    });
+  const result =
+    trigger === 'background'
+      ? await purgeExportCache(expoExportCacheFileSystem, {
+          minAgeMs: 0,
+          respectActiveShareGrace: true,
+        })
+      : await purgeExportCache(expoExportCacheFileSystem, {
+          minAgeMs: 0,
+          respectActiveShareGrace: false,
+        });
+
+  // Also sweep stale .dpbak copies left in <cacheDirectory>/DocumentPicker/ by expo-document-picker.
+  if (trigger !== 'background' && FileSystem.cacheDirectory) {
+    const base = FileSystem.cacheDirectory.endsWith('/')
+      ? FileSystem.cacheDirectory
+      : `${FileSystem.cacheDirectory}/`;
+    const pickerDir = `${base}DocumentPicker/`;
+    try {
+      if (await expoExportCacheFileSystem.directoryExists(pickerDir)) {
+        const entries =
+          await expoExportCacheFileSystem.listDirectoryFiles(pickerDir);
+        for (const entry of entries) {
+          if (!entry.isDirectory && entry.name.toLowerCase().endsWith('.dpbak')) {
+            await expoExportCacheFileSystem.deleteFileIdempotent(entry.uri);
+          }
+        }
+      }
+    } catch {
+      // Ignore secondary DocumentPicker cache sweep errors.
+    }
   }
-  return purgeExportCache(expoExportCacheFileSystem, {
-    minAgeMs: 0,
-    respectActiveShareGrace: false,
-  });
+
+  return result;
 }

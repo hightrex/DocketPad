@@ -83,39 +83,60 @@ export function base64ToBytes(base64: string): Uint8Array {
   return out;
 }
 
+const BASE64_CHAR_CODES = (() => {
+  const arr = new Uint8Array(BASE64_ALPHABET.length);
+  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+    arr[i] = BASE64_ALPHABET.charCodeAt(i);
+  }
+  return arr;
+})();
+const EQUALS_CHAR_CODE = 61; // '='
+const BASE64_ENCODE_BLOCK_BYTES = 3072; // Multiple of 3 -> 4096 base64 chars per slice
+
 /**
- * Encodes a `Uint8Array` into a standard RFC 4648 Base64 string.
+ * Encodes a `Uint8Array` into a standard RFC 4648 Base64 string using bounded block buffers
+ * to avoid per-triplet JS string/array allocations on large backup archives.
  */
 export function bytesToBase64(bytes: Uint8Array): string {
   if (bytes.length === 0) {
     return '';
   }
   const chunks: string[] = [];
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = byteAt(bytes, i);
-    const hasB1 = i + 1 < bytes.length;
-    const hasB2 = i + 2 < bytes.length;
-    const b1 = hasB1 ? byteAt(bytes, i + 1) : 0;
-    const b2 = hasB2 ? byteAt(bytes, i + 2) : 0;
+  const blockBuf = new Uint8Array((BASE64_ENCODE_BLOCK_BYTES / 3) * 4);
 
-    const triple = (b0 << 16) | (b1 << 8) | b2;
-    const idx0 = (triple >> 18) & 0x3f;
-    const idx1 = (triple >> 12) & 0x3f;
-    const idx2 = (triple >> 6) & 0x3f;
-    const idx3 = triple & 0x3f;
+  for (let blockStart = 0; blockStart < bytes.length; blockStart += BASE64_ENCODE_BLOCK_BYTES) {
+    const blockEnd = Math.min(bytes.length, blockStart + BASE64_ENCODE_BLOCK_BYTES);
+    let outIdx = 0;
 
-    const ch0 = BASE64_ALPHABET.charAt(idx0);
-    const ch1 = BASE64_ALPHABET.charAt(idx1);
-    const ch2 = hasB1 ? BASE64_ALPHABET.charAt(idx2) : '=';
-    const ch3 = hasB2 ? BASE64_ALPHABET.charAt(idx3) : '=';
-    chunks.push(ch0 + ch1 + ch2 + ch3);
+    for (let i = blockStart; i < blockEnd; i += 3) {
+      const b0 = byteAt(bytes, i);
+      const hasB1 = i + 1 < bytes.length;
+      const hasB2 = i + 2 < bytes.length;
+      const b1 = hasB1 ? byteAt(bytes, i + 1) : 0;
+      const b2 = hasB2 ? byteAt(bytes, i + 2) : 0;
+
+      const triple = (b0 << 16) | (b1 << 8) | b2;
+      blockBuf[outIdx++] = BASE64_CHAR_CODES[(triple >> 18) & 0x3f]!;
+      blockBuf[outIdx++] = BASE64_CHAR_CODES[(triple >> 12) & 0x3f]!;
+      blockBuf[outIdx++] = hasB1 ? BASE64_CHAR_CODES[(triple >> 6) & 0x3f]! : EQUALS_CHAR_CODE;
+      blockBuf[outIdx++] = hasB2 ? BASE64_CHAR_CODES[triple & 0x3f]! : EQUALS_CHAR_CODE;
+    }
+
+    chunks.push(String.fromCharCode(...blockBuf.subarray(0, outIdx)));
   }
+
   return chunks.join('');
 }
 
 function isStrippableMetadataMarker(marker: number): boolean {
-  // APP1 (0xE1: EXIF/GPS/XMP) through APP15 (0xEF), plus COM (0xFE)
-  return (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
+  // Strip APP1 (0xE1: EXIF/GPS/XMP), APP3..APP13 (0xE3..0xED), APP15 (0xEF), and COM (0xFE).
+  // Preserve APP2 (0xE2: ICC profile) and APP14 (0xEE: Adobe color transform) so colors stay accurate.
+  return (
+    marker === 0xe1 ||
+    (marker >= 0xe3 && marker <= 0xed) ||
+    marker === 0xef ||
+    marker === 0xfe
+  );
 }
 
 function isStandaloneMarker(marker: number): boolean {

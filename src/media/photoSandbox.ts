@@ -122,6 +122,46 @@ export function assertPathInsideSandbox(
 }
 
 /**
+ * Resolves a stored media path to the current app's `documentDirectory` when it contains
+ * a clean `docketpad_media/...` segment (for example after restoring a `.dpbak` onto a new
+ * device or iOS container UUID, including frozen `documents.signature_path` rows).
+ * Leaves paths without `/docketpad_media/` untouched so `assertPathInsideSandbox` still
+ * rejects any external or tampered path.
+ */
+export function resolveSandboxedMediaPath(
+  storedPath: string | null | undefined,
+  documentDirectory: string | null
+): string | null {
+  if (!storedPath || storedPath.trim().length === 0) {
+    return null;
+  }
+  if (!documentDirectory || documentDirectory.trim().length === 0) {
+    return storedPath;
+  }
+  const safeRoot = normalizeDirPrefix(documentDirectory);
+  if (storedPath.startsWith(safeRoot)) {
+    return storedPath;
+  }
+  const marker = '/docketpad_media/';
+  const markerIdx = storedPath.indexOf(marker);
+  if (markerIdx === -1) {
+    return storedPath;
+  }
+  const relativePart = storedPath.slice(markerIdx + 1);
+  if (
+    relativePart.includes('..') ||
+    relativePart.includes('\\') ||
+    relativePart.includes('?') ||
+    relativePart.includes('#') ||
+    relativePart.includes('%') ||
+    /[\u0000-\u001F\u007F]/.test(relativePart)
+  ) {
+    return storedPath;
+  }
+  return `${safeRoot}${relativePart}`;
+}
+
+/**
  * Verifies a media path sits strictly inside `<documentDirectory>/docketpad_media/`
  * (and never touches `<documentDirectory>/SQLite/` or outside directories) before deletion.
  */
